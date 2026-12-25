@@ -1,0 +1,34 @@
+# IncreMint 設定ファイル例
+# 配置先:
+#   - カレントディレクトリの ./incremint.toml
+#   - Windows: %APPDATA%\incremint\config.toml
+#   - Linux/WSL: ~/.config/incremint/config.toml
+#   - または --config <PATH> で明示指定
+
+[ui]
+# auto | line | off
+mode = "auto"
+# original (24-bit TrueColor) | terminal (ANSI 16色パレット)
+theme = "original"
+# 初期表示ビュー: eshop | raw (実行中に Tab / v で切替可能)
+initial_view = "eshop"
+# 完了後、プレゼントをクリック（または Enter/Space）するまで待って開封アニメーションを再生する
+click_to_open = true
+# 0.0 より大きいと指定秒数後に自動開封する（0.0 = 自動開封しない）
+auto_open_seconds = 0.0
+# 完了後のキャッチアップ・梱包アニメーションを省略する
+no_final_animation = false
+# 高速完了時の最大キャッチアップ＋梱包秒数
+fast_finish_max_secs = 1.8
+
+[audio]
+enabled = false
+# 0.0 〜 1.0
+volume = 0.8
+# 効果音 WAV ファイルを置くディレクトリ（未指定なら無音）
+# 期待するファイル名（いずれかが存在すれば再生）:
+#   drop     : SE_CANDY_DROP.wav / drop.wav
+#   slide    : SE_CRANE_SLIDE_TO_RIGHT_IN_LEFT.wav / slide.wav
+#   wrap     : SE_WRAPPING.wav / wrap.wav
+#   complete : SE_DOWNLOAD_COMPLETE.wav / complete.wav
+# sfx_dir = "./sfx"

@@ -1,0 +1,30 @@
+# IncreMint
+
+IncreMint は、ダウンロードの進捗を 3DS eShop 風のアニメーションで表示する CLI ツールです。`curl` や `wget` などのコマンドに加え、パイプ経由のデータ転送にも対応しています。
+
+## 主な特徴
+- **動的ターミナルサイズ対応**: フル（24行）⇄ コンパクト（14〜22行比例スケーリング）⇄ 1行表示（狭幅時）へ自動切替。描画失敗でダウンロードを止めない
+- **2種類の色テーマ**: `original`（24-bit TrueColor） / `terminal`（端末 ANSI 16色パレット）
+- **効果音（任意）**: `rodio` による WAV 非同期重ね鳴らし（`config.toml` または `--sfx-dir` で指定）
+- **画面切替 & クリック開封**: `Tab` / `v` で「eShop 演出 ⇄ 元の出力」をリアルタイム切替。完了後のプレゼントをクリック（または `Enter`/`Space`）すると開封アニメーション後に消え、元の出力を表示して終了コードを透過
+
+## 使い方
+```sh
+# デモ再生
+incremint demo --duration 16
+incremint demo --theme terminal --loop
+
+# コマンドのラップ
+incremint -- curl -fL -o file.bin https://example.org/file.bin
+incremint -- wget https://example.org/file.bin
+
+# パイプフィルタ
+curl -fsSL https://example.org/file.bin | incremint pipe --total 1048576 > file.bin
+```
+
+## ビルドとテスト
+
+```sh
+cargo test --locked
+cargo build --release --locked
+```

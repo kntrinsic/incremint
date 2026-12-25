@@ -1,0 +1,942 @@
+use crate::config::Theme;
+use crate::motion::{FALL, HANG_OFFSET, PERIOD, RAIL_Y, RELEASE, candy_sway, positions, release_height};
+use crate::state::{FallingCandy, Scene};
+use crossterm::style::Color;
+use std::collections::HashMap;
+use std::f64::consts::TAU;
+use std::sync::{Mutex, OnceLock};
+
+pub const BASE_HEIGHT: usize = 48;
+pub const RAIL_Y_INT: usize = RAIL_Y as usize;
+pub const BOX_CY: f64 = 34.5;
+pub const BOX_HALF_W: f64 = 12.0;
+pub const BOX_HALF_H: f64 = 12.0;
+pub const BOX_RADIUS: f64 = 4.2;
+pub const INNER_HALF_W: f64 = 11.6;
+pub const INNER_HALF_H: f64 = 11.6;
+pub const INNER_RADIUS: f64 = 3.9;
+pub const LIQUID_BOTTOM: f64 = 45.6;
+pub const LIQUID_TOP: f64 = 23.6;
+pub const GIFT_CY: f64 = BOX_CY + 0.5;
+pub const GIFT_HALF_W: f64 = 8.4;
+pub const GIFT_HALF_H: f64 = 8.4;
+pub const GIFT_RADIUS: f64 = 2.0;
+pub const CANDY_RADIUS: f64 = 4.75;
+pub const ALPHA_CUTOFF: f64 = 0.30;
+
+const BG_RGB: [f64; 3] = [18.0, 20.0, 24.0];
+const RAIL_RGB: [u8; 3] = [253, 167, 0];
+
+const COLORS: [([f64; 3], [f64; 3]); 5] = [
+    ([202.0, 40.0, 3.0], [255.0, 92.0, 33.0]),
+    ([111.0, 181.0, 4.0], [166.0, 245.0, 27.0]),
+    ([0.0, 125.0, 202.0], [31.0, 196.0, 255.0]),
+    ([196.0, 116.0, 0.0], [255.0, 187.0, 28.0]),
+    ([206.0, 43.0, 98.0], [255.0, 93.0, 151.0]),
+];
+
+const PAPER: [[f64; 3]; 5] = [
+    [255.0, 76.0, 78.0],
+    [166.0, 236.0, 7.0],
+    [43.0, 143.0, 255.0],
+    [255.0, 199.0, 5.0],
+    [255.0, 141.0, 169.0],
+];
+
+const SS_OFFSETS: [f64; 3] = [-1.0 / 3.0, 0.0, 1.0 / 3.0];
+const INV_SS2: f64 = 1.0 / 9.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pixel {
+    Empty,
+    Rail,
+    Rgb(u8, u8, u8),
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderedFrame {
+    pub lines: Vec<String>,
+    /// Terminal cell coordinates (col_min, col_max, row_min, row_max) of the gift box.
+    pub gift_rect: Option<(u16, u16, u16, u16)>,
+}
+
+struct SpritePx {
+    dx: i32,
+    dy: i32,
+    r: f64,
+    g: f64,
+    b: f64,
+    a: f64,
+}
+
+struct InnerPx {
+    x: usize,
+    y: usize,
+    cov: f64,
+    nx: f64,
+    ny: f64,
+}
+
+struct GlassPx {
+    x: usize,
+    y: usize,
+    empty: (u8, u8, u8),
+    reflection: f64,
+}
+
+struct BoxLayers {
+    inner: Vec<InnerPx>,
+    glass: Vec<GlassPx>,
+}
+
+struct ConfettiSpec {
+    side: f64,
+    delay: f64,
+    vx: f64,
+    vy: f64,
+    sway_amp: f64,
+    sway_freq: f64,
+    phase: f64,
+    gravity: f64,
+    color: [f64; 3],
+}
+
+static CANDY_CACHE: OnceLock<Vec<Vec<SpritePx>>> = OnceLock::new();
+static CRANE_CACHE: OnceLock<Vec<SpritePx>> = OnceLock::new();
+static BOX_CACHE: OnceLock<Mutex<HashMap<usize, BoxLayers>>> = OnceLock::new();
+static CONFETTI_CACHE: OnceLock<Vec<ConfettiSpec>> = OnceLock::new();
+
+#[inline]
+fn clamp01(v: f64) -> f64 {
+    v.clamp(0.0, 1.0)
+}
+
+#[inline]
+fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    let t = clamp01((x - a) / (b - a));
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn ease_out_back(t: f64) -> f64 {
+    let t = clamp01(t);
+    let c1 = 1.70158;
+    let c3 = c1 + 1.0;
+    let u = t - 1.0;
+    1.0 + c3 * u * u * u + c1 * u * u
+}
+
+#[inline]
+fn mix3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+#[inline]
+fn pack_rgb(r: f64, g: f64, b: f64) -> (u8, u8, u8) {
+    (
+        r.clamp(0.0, 255.0).round() as u8,
+        g.clamp(0.0, 255.0).round() as u8,
+        b.clamp(0.0, 255.0).round() as u8,
+    )
+}
+
+#[inline]
+fn blend_pixel(dst: Pixel, sr: f64, sg: f64, sb: f64, sa: f64) -> Pixel {
+    if sa <= 0.0 {
+        return dst;
+    }
+    if sa >= 0.999 {
+        let (r, g, b) = pack_rgb(sr, sg, sb);
+        return Pixel::Rgb(r, g, b);
+    }
+    let (dr, dg, db) = match dst {
+        Pixel::Rgb(r, g, b) => (r as f64, g as f64, b as f64),
+        Pixel::Empty | Pixel::Rail => (BG_RGB[0], BG_RGB[1], BG_RGB[2]),
+    };
+    let inv = 1.0 - sa;
+    let (r, g, b) = pack_rgb(dr * inv + sr * sa, dg * inv + sg * sa, db * inv + sb * sa);
+    Pixel::Rgb(r, g, b)
+}
+
+#[inline]
+fn glass_pixel(dst: Pixel, reflection: f64) -> Pixel {
+    let (r, g, b) = match dst {
+        Pixel::Rgb(r, g, b) => (r as f64, g as f64, b as f64),
+        Pixel::Empty | Pixel::Rail => (BG_RGB[0], BG_RGB[1], BG_RGB[2]),
+    };
+    let (nr, ng, nb) = pack_rgb(
+        r + (255.0 - r) * reflection,
+        g + (254.0 - g) * reflection,
+        b + (250.0 - b) * reflection,
+    );
+    Pixel::Rgb(nr, ng, nb)
+}
+
+fn sd_rounded_box(px: f64, py: f64, hw: f64, hh: f64, r: f64) -> f64 {
+    let qx = px.abs() - hw + r;
+    let qy = py.abs() - hh + r;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    let inside = qx.max(qy).min(0.0);
+    ox.hypot(oy) + inside - r
+}
+
+fn sd_equilateral_triangle(px: f64, py: f64, r: f64) -> f64 {
+    let k = 1.7320508075688772;
+    let mut x = px.abs() - r;
+    let mut y = -py + r / k;
+    if x + k * y > 0.0 {
+        let nx = (x - k * y) * 0.5;
+        let ny = (-k * x - y) * 0.5;
+        x = nx;
+        y = ny;
+    }
+    x -= x.clamp(-2.0 * r, 0.0);
+    -x.hypot(y) * if y >= 0.0 { 1.0 } else { -1.0 }
+}
+
+fn sd_heart(px: f64, py: f64) -> f64 {
+    let x = px.abs() * 0.92;
+    let y = -py * 0.92 + 0.56;
+    if y + x > 1.0 {
+        return (x - 0.25).hypot(y - 0.75) - 0.3535533905932738;
+    }
+    let a = x.hypot(y - 1.0);
+    let t = (x + y).max(0.0) * 0.5;
+    let b = (x - t).hypot(y - t);
+    let d = a.min(b);
+    if x - y >= 0.0 { d } else { -d }
+}
+
+fn candy_sdf(shape: usize, nx: f64, ny: f64) -> f64 {
+    match shape {
+        0 => sd_rounded_box(nx, ny, 0.78, 0.78, 0.43),
+        1 => {
+            let mut d = sd_heart(nx * 0.92, (ny + 0.04) * 0.92) - 0.04;
+            let lobes = (nx.abs() - 0.415).hypot(ny + 0.28) - 0.46;
+            d = d.min(lobes);
+            let notch = 0.22 - (nx * 1.15).hypot(ny + 0.62);
+            d.max(notch)
+        }
+        2 => sd_equilateral_triangle(nx, ny - 0.12, 0.48) - 0.34,
+        3 => {
+            let outer = nx.hypot(ny) - 0.86;
+            let hole = 0.26 - nx.hypot(ny);
+            outer.max(hole)
+        }
+        _ => {
+            let rx = (nx - ny) * 0.7071067811865476;
+            let ry = (nx + ny) * 0.7071067811865476;
+            sd_rounded_box(rx, ry, 0.74, 0.74, 0.26)
+        }
+    }
+}
+
+fn shade_candy(shape: usize, palette: usize, nx: f64, ny: f64, d: f64) -> [f64; 3] {
+    let (top, bottom) = COLORS[palette % 5];
+    let mut rgb = mix3(top, bottom, smoothstep(-0.59, 0.65, ny));
+    let rim = smoothstep(-0.23, -0.04, d) * smoothstep(0.15, 0.80, ny);
+    rgb = mix3(rgb, [255.0, 252.0, 195.0], 0.32 * rim);
+    let (gx, gy) = [(-2.0, -2.0), (-2.0, -2.0), (-1.0, -1.0), (-2.0, -2.0), (-1.0, -2.0)][shape % 5];
+    let r2 = (nx * CANDY_RADIUS - gx).powi(2) + (ny * CANDY_RADIUS - gy).powi(2);
+    let glint = 1.12 * (1.0 - smoothstep(0.42, 1.37, r2)) + 0.26 * (-r2 / 1.85).exp();
+    mix3(rgb, [255.0, 255.0, 250.0], glint.min(1.0))
+}
+
+fn candy_sprite(shape: usize, palette: usize) -> &'static [SpritePx] {
+    let cache = CANDY_CACHE.get_or_init(|| {
+        let mut all = Vec::with_capacity(25);
+        let size = 11_i32;
+        let half = size / 2;
+        let aa = 0.08;
+        for s in 0..5 {
+            for p in 0..5 {
+                let mut items = Vec::new();
+                for py in 0..size {
+                    let dy = py - half;
+                    for px in 0..size {
+                        let dx = px - half;
+                        let (mut acc_a, mut acc_r, mut acc_g, mut acc_b) = (0.0, 0.0, 0.0, 0.0);
+                        for oy in SS_OFFSETS {
+                            let ny = (dy as f64 + oy) / CANDY_RADIUS;
+                            for ox in SS_OFFSETS {
+                                let nx = (dx as f64 + ox) / CANDY_RADIUS;
+                                let d = candy_sdf(s, nx, ny);
+                                let cov = clamp01(0.5 - d / aa);
+                                if cov > 0.0 {
+                                    let c = shade_candy(s, p, nx, ny, d);
+                                    acc_r += c[0] * cov;
+                                    acc_g += c[1] * cov;
+                                    acc_b += c[2] * cov;
+                                    acc_a += cov;
+                                }
+                            }
+                        }
+                        let a = acc_a * INV_SS2;
+                        if a >= ALPHA_CUTOFF {
+                            items.push(SpritePx {
+                                dx,
+                                dy,
+                                r: acc_r / acc_a,
+                                g: acc_g / acc_a,
+                                b: acc_b / acc_a,
+                                a,
+                            });
+                        }
+                    }
+                }
+                all.push(items);
+            }
+        }
+        all
+    });
+    &cache[(shape % 5) * 5 + (palette % 5)]
+}
+
+fn crane_sprite() -> &'static [SpritePx] {
+    CRANE_CACHE.get_or_init(|| {
+        let mut items = vec![
+            SpritePx { dx: 0, dy: 2, r: 140.0, g: 147.0, b: 153.0, a: 1.0 },
+            SpritePx { dx: 0, dy: 3, r: 241.0, g: 244.0, b: 246.0, a: 1.0 },
+            SpritePx { dx: 0, dy: 4, r: 185.0, g: 192.0, b: 198.0, a: 1.0 },
+        ];
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let (mut alpha, mut red, mut green, mut blue) = (0.0, 0.0, 0.0, 0.0);
+                for oy in SS_OFFSETS {
+                    for ox in SS_OFFSETS {
+                        let sx = dx as f64 + ox;
+                        let sy = dy as f64 + oy;
+                        let a = clamp01(0.5 - (sx.hypot(sy) - 1.82) / 0.22);
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        let nx = sx / 2.0;
+                        let ny = sy / 2.0;
+                        let nz = (1.0 - nx * nx - ny * ny).max(0.05).sqrt();
+                        let diffuse = (-0.45 * nx - 0.58 * ny + 0.68 * nz).max(0.0);
+                        let spec = (-0.35 * nx - 0.48 * ny + 0.80 * nz).max(0.0).powi(7);
+                        let body = [253.0 + 2.0 * diffuse, 132.0 + 72.0 * diffuse, 1.0 + 45.0 * diffuse];
+                        let rgb = mix3(body, [255.0, 255.0, 255.0], 0.9 * spec);
+                        red += rgb[0] * a;
+                        green += rgb[1] * a;
+                        blue += rgb[2] * a;
+                        alpha += a;
+                    }
+                }
+                if alpha * INV_SS2 >= ALPHA_CUTOFF {
+                    items.push(SpritePx {
+                        dx,
+                        dy,
+                        r: red / alpha,
+                        g: green / alpha,
+                        b: blue / alpha,
+                        a: alpha * INV_SS2,
+                    });
+                }
+            }
+        }
+        items
+    })
+}
+
+fn build_box_layers(width: usize) -> BoxLayers {
+    let mid = (width / 2) as f64;
+    let mut inner = Vec::new();
+    let mut glass = Vec::new();
+    let x_start = (width / 2).saturating_sub(BOX_HALF_W as usize);
+    let x_end = ((width / 2) + BOX_HALF_W as usize).min(width.saturating_sub(1));
+
+    for y in 0..BASE_HEIGHT {
+        let py = y as f64 - BOX_CY;
+        for x in x_start..=x_end {
+            let px = x as f64 - mid;
+            let depth = -sd_rounded_box(px, py, BOX_HALF_W, BOX_HALF_H, BOX_RADIUS);
+            if depth <= -0.5 {
+                continue;
+            }
+            let d = sd_rounded_box(px, py, INNER_HALF_W, INNER_HALF_H, INNER_RADIUS);
+            let coverage = clamp01(0.5 - d);
+            if coverage > 0.0 {
+                inner.push(InnerPx {
+                    x,
+                    y,
+                    cov: coverage,
+                    nx: px / INNER_HALF_W,
+                    ny: py / INNER_HALF_H,
+                });
+            }
+            let cov = smoothstep(-0.7, 0.35, depth);
+            let edge = 1.0 - smoothstep(0.2, 1.42, depth);
+            let shoulder = (-((depth - 1.55) / 0.93).powi(2)).exp();
+            let key = (-(((px + 9.3).powi(2) + (py + 9.4).powi(2)) / 6.8)).exp();
+            let top = (-((py + 10.8) / 1.32).powi(2) - ((px + 3.5) / 8.0).powi(2)).exp();
+            let foot = smoothstep(9.0, 12.0, py);
+            let side = smoothstep(9.2, 11.8, px.abs());
+            let reflection = clamp01(
+                0.01 + 0.72 * edge + 0.24 * shoulder * side + 0.88 * key + 0.39 * top + 0.25 * foot,
+            );
+            let sheen = (-((px + 0.65 * py + 8.0) / 4.2).powi(2)).exp();
+            let light = 0.63 + 0.12 * ((py + 2.0) / 14.0).powi(2) + 0.10 * shoulder + 0.08 * top + 0.12 * sheen;
+            let body = mix3(BG_RGB, [255.0, 253.0, 230.0], light);
+            let empty = mix3(BG_RGB, body, cov);
+            glass.push(GlassPx {
+                x,
+                y,
+                empty: pack_rgb(empty[0], empty[1], empty[2]),
+                reflection: reflection * cov,
+            });
+        }
+    }
+    BoxLayers { inner, glass }
+}
+
+fn ribbon_color(lx: f64, ly: f64, v_prog: f64, h_prog: f64, bow_scale: f64) -> [f64; 3] {
+    let v = clamp01((ly + GIFT_HALF_H) / (2.0 * GIFT_HALF_H));
+    let mut rgb = mix3([255.0, 253.0, 220.0], [255.0, 202.0, 48.0], v);
+    let ax = lx.abs();
+    if ax <= 1.0 {
+        let length = clamp01(17.0 * v_prog - (8.0 - ly));
+        let satin = mix3([255.0, 186.0, 136.0], [255.0, 109.0, 38.0], smoothstep(0.21, 0.70, v));
+        rgb = mix3(rgb, satin, length * (1.0 - 0.16 * lx));
+    }
+    if ly.abs() <= 1.0 {
+        let length = clamp01(9.0 * h_prog - (8.0 - ax));
+        rgb = mix3(rgb, [245.0, 114.0 - ly * 23.0, 57.0 - ly * 11.0], length);
+    }
+    if bow_scale <= 0.02 {
+        return rgb;
+    }
+
+    let x = ax / bow_scale;
+    let y = ly / bow_scale;
+    if y > 1.0 && y < 7.2 {
+        let tail = (x - (y * 0.83 + 1.12)).abs() - 1.96;
+        let notch = (x - 5.7).min(y - 5.1);
+        let d = tail.max(notch);
+        if d < 0.8 {
+            rgb = mix3(rgb, [148.0, 55.0, 17.0], 0.42);
+        }
+        if d <= 0.0 {
+            rgb = mix3([249.0, 108.0, 59.0], [255.0, 47.0, 60.0], clamp01((y - 1.0) / 5.0));
+        }
+    }
+
+    let u = (x - 4.1) / 3.85;
+    let h = (1.0 - u * u).max(0.0).sqrt();
+    let top = -0.65 - 3.1 * h - 1.15 * u;
+    let bottom = 0.25 + 1.05 * h - 0.3 * u;
+    if u.abs() < 1.02 && y >= top - 0.2 && y <= bottom + 0.65 {
+        if y > bottom {
+            rgb = [170.0, 64.0, 24.0];
+        } else if y > -1.04 * h - 0.26 * u {
+            rgb = mix3([153.0, 14.0, 7.0], [225.0, 64.0, 27.0], clamp01(y + 0.4));
+        } else {
+            rgb = mix3([255.0, 152.0, 89.0], [246.0, 76.0, 34.0], clamp01((y - top) / 3.0));
+        }
+    }
+
+    let knot = sd_rounded_box(x, y + 0.1, 1.55, 1.85, 0.72);
+    if knot < 0.53 {
+        rgb = [163.0, 42.0, 11.0];
+    }
+    if knot < 0.0 {
+        rgb = mix3([255.0, 115.0, 40.0], [221.0, 49.0, 6.0], clamp01((y + 1.0) / 2.5));
+    }
+    rgb
+}
+
+fn rnd(n: f64) -> f64 {
+    let v = (n * 14.83 + 1.28).sin() * 4375.123;
+    v - v.floor()
+}
+
+fn confetti_list() -> &'static [ConfettiSpec] {
+    CONFETTI_CACHE.get_or_init(|| {
+        let mut items = Vec::with_capacity(48);
+        for i in 0..48 {
+            let fi = i as f64;
+            let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+            items.push(ConfettiSpec {
+                side,
+                delay: rnd(fi + 53.0) * 0.34,
+                vx: side * (9.5 + rnd(fi + 1.0) * 28.0),
+                vy: -(22.0 + rnd(fi + 4.0) * 34.0),
+                sway_amp: 0.8 + rnd(fi + 11.0) * 2.0,
+                sway_freq: 6.0 + rnd(fi + 17.0) * 4.5,
+                phase: rnd(fi + 23.0) * TAU,
+                gravity: 32.0 + rnd(fi + 29.0) * 14.0,
+                color: PAPER[i % PAPER.len()],
+            });
+        }
+        items
+    })
+}
+
+fn blit(rows: &mut [Vec<Pixel>], width: usize, cx: f64, cy: f64, sprite: &[SpritePx], clip_y: Option<i32>) {
+    let ix = cx.round() as i32;
+    let iy = cy.round() as i32;
+    for sp in sprite {
+        if sp.a < 0.33 {
+            continue;
+        }
+        let y = iy + sp.dy;
+        if y < 0 || y >= BASE_HEIGHT as i32 {
+            continue;
+        }
+        if let Some(cy_max) = clip_y {
+            if y > cy_max {
+                continue;
+            }
+        }
+        let x = ix + sp.dx;
+        if x >= 0 && x < width as i32 {
+            let sa = smoothstep(0.17, 0.74, sp.a);
+            let dst = rows[y as usize][x as usize];
+            rows[y as usize][x as usize] = blend_pixel(dst, sp.r, sp.g, sp.b, sa);
+        }
+    }
+}
+
+pub fn gap_for_width(width: usize) -> f64 {
+    let mid = (width / 2) as i32;
+    ((mid - 4) / 3).clamp(10, 14) as f64
+}
+
+pub fn render_pixels(scene: &Scene, width: usize) -> Vec<Vec<Pixel>> {
+    let mut rows = vec![vec![Pixel::Empty; width]; BASE_HEIGHT];
+    let mid = width / 2;
+
+    if scene.show_rail {
+        for x in 0..width {
+            rows[RAIL_Y_INT][x] = Pixel::Rail;
+        }
+        let crane = crane_sprite();
+        for j in 0..4 {
+            let (hx, hy) = scene.hooks[j];
+            blit(&mut rows, width, hx, hy, crane, None);
+            if scene.hanging[j] {
+                blit(
+                    &mut rows,
+                    width,
+                    hx + scene.sway_x,
+                    hy + HANG_OFFSET,
+                    candy_sprite((scene.batch + j) % 5, (scene.batch * 2 + j) % 5),
+                    None,
+                );
+            }
+        }
+    }
+
+    let surface_y = LIQUID_BOTTOM + (LIQUID_TOP - LIQUID_BOTTOM) * (scene.fill_level / 20.0);
+
+    let box_cache = BOX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = box_cache.lock().unwrap();
+    let layers = guard.entry(width).or_insert_with(|| build_box_layers(width));
+
+    // Gentle vertical bounce when waiting for click
+    let open = scene.open_progress.clamp(0.0, 1.0);
+    let gift_fade = 1.0 - smoothstep(0.45, 0.98, open);
+    let box_offset_y = if scene.waiting_click {
+        (scene.anim_time * 5.0).sin() * 0.55
+    } else {
+        0.0
+    };
+
+    // 2. Back glass (fades during opening animation)
+    for g in &layers.glass {
+        if open < 0.01 {
+            rows[g.y][g.x] = Pixel::Rgb(g.empty.0, g.empty.1, g.empty.2);
+        } else if gift_fade > 0.02 {
+            let y_split = (g.y as f64 - BOX_CY).signum();
+            let shift = (y_split * open * 4.0).round() as i32;
+            let ty = g.y as i32 + shift;
+            if ty >= 0 && ty < BASE_HEIGHT as i32 {
+                rows[ty as usize][g.x] = blend_pixel(
+                    rows[ty as usize][g.x],
+                    g.empty.0 as f64,
+                    g.empty.1 as f64,
+                    g.empty.2 as f64,
+                    gift_fade,
+                );
+            }
+        }
+    }
+
+    // Falling candies behind front glass, clipped at liquid surface
+    let clip_y = surface_y.floor() as i32;
+    for f in &scene.falling {
+        if !f.landed {
+            let age = (f.elapsed / FALL).clamp(0.0, 1.0);
+            let y = f.start_y + (surface_y - f.start_y) * age * age;
+            blit(
+                &mut rows,
+                width,
+                mid as f64,
+                y,
+                candy_sprite(f.shape, f.palette),
+                Some(clip_y),
+            );
+        }
+    }
+
+    // 3. Liquid fill (hidden once fully opening)
+    if scene.fill_level > 0.0 && open < 0.05 {
+        for inp in &layers.inner {
+            let depth = inp.y as f64 + 0.5 - surface_y;
+            if depth <= 0.0 {
+                continue;
+            }
+            let v = clamp01((inp.ny + 1.0) / 2.0);
+            let mut rgb = mix3([255.0, 181.0, 65.0], [247.0, 128.0, 69.0], v);
+            let side = smoothstep(0.70, 0.96, inp.nx.abs());
+            rgb = mix3(rgb, [255.0, 182.0, 87.0], 0.52 * side);
+            rgb = mix3(rgb, [255.0, 214.0, 95.0], 1.0 - smoothstep(0.7, 1.55, depth));
+            let a = inp.cov * clamp01(depth);
+            rows[inp.y][inp.x] = blend_pixel(rows[inp.y][inp.x], rgb[0], rgb[1], rgb[2], a);
+        }
+    }
+
+    // 3b. Wrapped gift icon (splits open when open_progress > 0)
+    if let Some(finish) = scene.wrap_elapsed {
+        let base_alpha = smoothstep(0.0, 0.16, finish) * gift_fade;
+        let v_prog = smoothstep(0.0, 0.28, finish);
+        let h_prog = smoothstep(0.05, 0.30, finish);
+        let bow_t = clamp01((finish - 0.12) / 0.26);
+        let bow_scale = if bow_t > 0.0 {
+            0.1 + 0.9 * ease_out_back(bow_t)
+        } else {
+            0.0
+        };
+        let split_dx = open * 6.5;
+        let split_dy = -open * 3.0;
+        for inp in &layers.inner {
+            let lx = inp.x as f64 - mid as f64;
+            let ly = inp.y as f64 - (GIFT_CY + box_offset_y);
+            let d_gift = sd_rounded_box(lx, ly, GIFT_HALF_W, GIFT_HALF_H, GIFT_RADIUS);
+            let g_cov = clamp01(0.5 - d_gift / 0.35);
+            if g_cov <= 0.0 {
+                continue;
+            }
+            let a = inp.cov * g_cov * base_alpha;
+            if a <= 0.01 {
+                continue;
+            }
+            let rgb = ribbon_color(lx, ly, v_prog, h_prog, bow_scale);
+            let tx = if open > 0.01 {
+                let side = if lx < 0.0 { -1.0 } else { 1.0 };
+                (inp.x as f64 + side * split_dx).round() as i32
+            } else {
+                inp.x as i32
+            };
+            let ty = if open > 0.01 {
+                (inp.y as f64 + split_dy * (1.0 - (ly + GIFT_HALF_H) / (2.0 * GIFT_HALF_H))).round() as i32
+            } else {
+                inp.y as i32
+            };
+            if tx >= 0 && tx < width as i32 && ty >= 0 && ty < BASE_HEIGHT as i32 {
+                rows[ty as usize][tx as usize] =
+                    blend_pixel(rows[ty as usize][tx as usize], rgb[0], rgb[1], rgb[2], a);
+            }
+        }
+    }
+
+    // 4. Front glass reflections
+    if open < 0.05 {
+        for g in &layers.glass {
+            let mut refl = g.reflection;
+            if scene.pulse_hint {
+                refl = clamp01(refl + 0.14);
+            }
+            rows[g.y][g.x] = glass_pixel(rows[g.y][g.x], refl);
+        }
+    }
+
+    drop(guard);
+
+    // 5. Confetti burst on wrap (and second bigger burst on click-open!)
+    if let Some(finish) = scene.wrap_elapsed {
+        if (1.0..3.8).contains(&finish) {
+            draw_confetti(&mut rows, width, mid as f64, finish - 1.0, 1.0);
+        }
+    }
+    if open > 0.0 && open < 0.98 {
+        draw_confetti(&mut rows, width, mid as f64, open * 1.4, 1.25);
+    }
+
+    rows
+}
+
+fn draw_confetti(rows: &mut [Vec<Pixel>], width: usize, mid: f64, clock: f64, spread: f64) {
+    for c in confetti_list() {
+        let ct = clock - c.delay * 0.6;
+        if ct <= 0.0 || ct > 2.45 {
+            continue;
+        }
+        let fade = smoothstep(0.0, 0.08, ct) * (1.0 - smoothstep(1.5, 2.35, ct));
+        if fade < ALPHA_CUTOFF {
+            continue;
+        }
+        let fx = mid + c.side * 10.0 + c.vx * spread * ct + c.sway_amp * (c.sway_freq * ct + c.phase).sin();
+        let fy = 28.0 + c.vy * spread * ct + 0.5 * c.gravity * ct * ct;
+        let ix = fx.round() as i32;
+        let iy = fy.round() as i32;
+        let spin = (ct * 9.5 + c.phase).cos();
+        if iy >= 0 && iy < BASE_HEIGHT as i32 && ix >= 0 && ix < width as i32 {
+            let dst = rows[iy as usize][ix as usize];
+            rows[iy as usize][ix as usize] = blend_pixel(dst, c.color[0], c.color[1], c.color[2], fade);
+        }
+        if spin.abs() > 0.45 {
+            let ox = if spin > 0.0 { 1 } else { -1 };
+            let nx = ix + ox;
+            if iy >= 0 && iy < BASE_HEIGHT as i32 && nx >= 0 && nx < width as i32 {
+                let dst = rows[iy as usize][nx as usize];
+                rows[iy as usize][nx as usize] = blend_pixel(dst, c.color[0], c.color[1], c.color[2], fade * 0.85);
+            }
+        } else if (ct * 9.5 + c.phase).sin().abs() > 0.65 {
+            let ny = iy + 1;
+            if ny >= 0 && ny < BASE_HEIGHT as i32 && ix >= 0 && ix < width as i32 {
+                let dst = rows[ny as usize][ix as usize];
+                rows[ny as usize][ix as usize] = blend_pixel(dst, c.color[0], c.color[1], c.color[2], fade * 0.80);
+            }
+        }
+    }
+}
+
+fn nearest_ansi16(r: u8, g: u8, b: u8) -> u8 {
+    // Map RGB to standard ANSI 16 color codes (0..15) so terminal themes apply naturally.
+    let palette: [(u8, u8, u8); 16] = [
+        (0, 0, 0),       // 0 black
+        (170, 0, 0),     // 1 red
+        (0, 170, 0),     // 2 green
+        (170, 120, 0),   // 3 yellow/orange
+        (0, 85, 190),    // 4 blue
+        (170, 0, 170),   // 5 magenta
+        (0, 170, 170),   // 6 cyan
+        (190, 190, 190), // 7 grey
+        (95, 95, 95),    // 8 dark grey
+        (255, 85, 85),   // 9 bright red
+        (85, 255, 85),   // 10 bright green
+        (255, 220, 85),  // 11 bright yellow
+        (85, 170, 255),  // 12 bright blue
+        (255, 85, 170),  // 13 bright magenta
+        (85, 255, 255),  // 14 bright cyan
+        (255, 255, 255), // 15 white
+    ];
+    let mut best = 15_u8;
+    let mut best_d = i32::MAX;
+    for (idx, (pr, pg, pb)) in palette.iter().enumerate() {
+        let dr = r as i32 - *pr as i32;
+        let dg = g as i32 - *pg as i32;
+        let db = b as i32 - *pb as i32;
+        let d = dr * dr * 3 + dg * dg * 4 + db * db * 2;
+        if d < best_d {
+            best_d = d;
+            best = idx as u8;
+        }
+    }
+    best
+}
+
+fn fg_code(p: Pixel, theme: Theme) -> String {
+    let (r, g, b) = match p {
+        Pixel::Rail => (RAIL_RGB[0], RAIL_RGB[1], RAIL_RGB[2]),
+        Pixel::Rgb(r, g, b) => (r, g, b),
+        Pixel::Empty => return String::new(),
+    };
+    match theme {
+        Theme::Original => format!("\x1b[38;2;{r};{g};{b}m"),
+        Theme::Terminal => {
+            let idx = nearest_ansi16(r, g, b);
+            if idx < 8 {
+                format!("\x1b[{}m", 30 + idx)
+            } else {
+                format!("\x1b[{}m", 90 + (idx - 8))
+            }
+        }
+    }
+}
+
+fn bg_code(p: Pixel, theme: Theme) -> String {
+    let (r, g, b) = match p {
+        Pixel::Rail => (RAIL_RGB[0], RAIL_RGB[1], RAIL_RGB[2]),
+        Pixel::Rgb(r, g, b) => (r, g, b),
+        Pixel::Empty => return String::new(),
+    };
+    match theme {
+        Theme::Original => format!("\x1b[48;2;{r};{g};{b}m"),
+        Theme::Terminal => {
+            let idx = nearest_ansi16(r, g, b);
+            if idx < 8 {
+                format!("\x1b[{}m", 40 + idx)
+            } else {
+                format!("\x1b[{}m", 100 + (idx - 8))
+            }
+        }
+    }
+}
+
+fn paint_pair(top: Pixel, bottom: Pixel, theme: Theme) -> String {
+    if top == Pixel::Rail || bottom == Pixel::Rail {
+        let other = if top == Pixel::Rail { bottom } else { top };
+        if other == Pixel::Empty || other == Pixel::Rail {
+            return format!("{}─", fg_code(Pixel::Rail, theme));
+        }
+        let ch = if top == Pixel::Rail { '▄' } else { '▀' };
+        return format!("{}{}", fg_code(other, theme), ch);
+    }
+    match (top, bottom) {
+        (Pixel::Empty, Pixel::Empty) => " ".to_string(),
+        (Pixel::Empty, b) => format!("{}▄", fg_code(b, theme)),
+        (t, Pixel::Empty) => format!("{}▀", fg_code(t, theme)),
+        (t, b) if t == b => format!("{}█", fg_code(t, theme)),
+        (t, b) => format!("{}{}▀\x1b[49m", fg_code(t, theme), bg_code(b, theme)),
+    }
+}
+
+/// Scale pixel buffer vertically using nearest sampling to fit shorter terminals dynamically.
+fn scale_rows(rows: Vec<Vec<Pixel>>, target_px_h: usize) -> Vec<Vec<Pixel>> {
+    let src_h = rows.len();
+    let target_even = (target_px_h / 2 * 2).max(20).min(src_h);
+    if target_even == src_h {
+        return rows;
+    }
+    let mut out = Vec::with_capacity(target_even);
+    for y in 0..target_even {
+        let sy = ((y as f64 + 0.5) * src_h as f64 / target_even as f64).floor() as usize;
+        out.push(rows[sy.min(src_h - 1)].clone());
+    }
+    out
+}
+
+pub fn render_to_ansi(scene: &Scene, term_cols: u16, term_rows: u16, theme: Theme) -> RenderedFrame {
+    let usable_w = (term_cols as usize).saturating_sub(1).min(89);
+    let width = if usable_w % 2 == 0 {
+        usable_w.saturating_sub(1)
+    } else {
+        usable_w
+    }
+    .max(35);
+
+    // Reserve 1 row for the status line
+    let max_art_rows = (term_rows as usize).saturating_sub(1).clamp(10, BASE_HEIGHT / 2);
+    let target_px_h = max_art_rows * 2;
+    let raw = render_pixels(scene, width);
+    let scaled = scale_rows(raw, target_px_h);
+    let actual_art_rows = scaled.len() / 2;
+
+    let mut lines = Vec::with_capacity(actual_art_rows);
+    for pair in scaled.chunks_exact(2) {
+        let mut s = String::with_capacity(width * 12);
+        for (&t, &b) in pair[0].iter().zip(pair[1].iter()) {
+            s.push_str(&paint_pair(t, b, theme));
+        }
+        s.push_str("\x1b[0m");
+        lines.push(s);
+    }
+
+    let pad_left = term_cols.saturating_sub(width as u16) / 2;
+    let mid = (width / 2) as u16;
+    let col_min = pad_left + mid.saturating_sub(BOX_HALF_W as u16);
+    let col_max = pad_left + (mid + BOX_HALF_W as u16).min(term_cols.saturating_sub(1));
+    let scale_y = actual_art_rows as f64 / (BASE_HEIGHT as f64 / 2.0);
+    let row_min = ((BOX_CY - BOX_HALF_H) / 2.0 * scale_y).floor().max(0.0) as u16;
+    let row_max = ((BOX_CY + BOX_HALF_H) / 2.0 * scale_y).ceil() as u16;
+
+    RenderedFrame {
+        lines,
+        gift_rect: Some((col_min, col_max, row_min, row_max)),
+    }
+}
+
+/// Build a demo Scene matching candy.py's exact 20.5-second loop.
+pub fn demo_scene(seconds: f64, width: usize) -> Scene {
+    let fill_duration = PERIOD * 5.0;
+    let batch = ((seconds / PERIOD) as usize).min(4);
+    let t = seconds - batch as f64 * PERIOD;
+    let gap = gap_for_width(width);
+    let show_rail = seconds < fill_duration - 0.12;
+    let hooks = positions(batch, t, width as f64, gap, RAIL_Y);
+    let mut hanging = [false; 4];
+    for j in 0..4 {
+        hanging[j] = t < RELEASE[j];
+    }
+
+    let mut fill_level = 0.0;
+    let mut falling = Vec::new();
+    for k in 0..5 {
+        let k_base = k as f64 * PERIOD;
+        for (j, &rel) in RELEASE.iter().enumerate() {
+            let elapsed = seconds - (k_base + rel + FALL);
+            if elapsed >= 0.20 {
+                fill_level += 1.0;
+            } else if elapsed > 0.0 {
+                let u = elapsed / 0.20;
+                fill_level += u * u * (3.0 - 2.0 * u);
+            }
+            if k == batch {
+                let age = (t - rel) / FALL;
+                if (0.0..1.0).contains(&age) {
+                    falling.push(FallingCandy {
+                        batch: k,
+                        j,
+                        shape: (k + j) % 5,
+                        palette: (k * 2 + j) % 5,
+                        start_y: release_height(j),
+                        elapsed: t - rel,
+                        landed: false,
+                        rise_elapsed: 0.0,
+                    });
+                }
+            }
+        }
+    }
+
+    let finish = seconds - fill_duration;
+    let wrap_elapsed = if finish >= 0.0 { Some(finish) } else { None };
+    Scene {
+        show_rail,
+        batch,
+        hooks,
+        hanging,
+        sway_x: candy_sway(batch, t),
+        falling,
+        fill_level,
+        wrap_elapsed,
+        waiting_click: false,
+        open_progress: 0.0,
+        anim_time: seconds,
+        spinner_phase: 0.0,
+        pulse_hint: false,
+        failed: false,
+    }
+}
+
+#[allow(dead_code)]
+pub fn color_reset() -> Color {
+    Color::Reset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_both_themes_and_dynamic_sizes() {
+        let s = demo_scene(1.1, 89);
+        let f_orig = render_to_ansi(&s, 90, 25, Theme::Original);
+        assert_eq!(f_orig.lines.len(), 24);
+        assert!(f_orig.lines.iter().any(|l| l.contains('─')));
+
+        let f_term = render_to_ansi(&s, 90, 25, Theme::Terminal);
+        assert_eq!(f_term.lines.len(), 24);
+        assert!(!f_term.lines[0].contains("38;2;"));
+
+        let f_compact = render_to_ansi(&s, 60, 16, Theme::Original);
+        assert_eq!(f_compact.lines.len(), 15);
+    }
+}

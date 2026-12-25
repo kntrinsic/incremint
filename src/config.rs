@@ -1,0 +1,490 @@
+use serde::Deserialize;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiMode {
+    Auto,
+    Line,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    Original,
+    Terminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewMode {
+    Eshop,
+    Raw,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub ui_mode: UiMode,
+    pub theme: Theme,
+    pub initial_view: ViewMode,
+    pub click_to_open: bool,
+    pub auto_open_seconds: f64,
+    pub no_final_animation: bool,
+    pub fast_finish_max_secs: f64,
+    pub sfx_enabled: bool,
+    pub sfx_volume: f32,
+    pub sfx_dir: Option<PathBuf>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            ui_mode: UiMode::Auto,
+            theme: Theme::Original,
+            initial_view: ViewMode::Eshop,
+            click_to_open: true,
+            auto_open_seconds: 0.0,
+            no_final_animation: false,
+            fast_finish_max_secs: 1.8,
+            sfx_enabled: false,
+            sfx_volume: 0.8,
+            sfx_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FileConfig {
+    ui: Option<UiFileConfig>,
+    audio: Option<AudioFileConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UiFileConfig {
+    mode: Option<UiMode>,
+    theme: Option<Theme>,
+    initial_view: Option<ViewMode>,
+    click_to_open: Option<bool>,
+    auto_open_seconds: Option<f64>,
+    no_final_animation: Option<bool>,
+    fast_finish_max_secs: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AudioFileConfig {
+    enabled: Option<bool>,
+    volume: Option<f32>,
+    sfx_dir: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CommandKind {
+    Wrap { program: String, args: Vec<String> },
+    Pipe { total: Option<u64> },
+    Demo { loop_mode: bool, duration: f64 },
+    Help,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedCli {
+    pub config: AppConfig,
+    pub command: CommandKind,
+}
+
+fn default_config_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    paths.push(PathBuf::from("incremint.toml"));
+    if let Ok(appdata) = env::var("APPDATA") {
+        paths.push(PathBuf::from(appdata).join("incremint").join("config.toml"));
+    }
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        paths.push(PathBuf::from(xdg).join("incremint").join("config.toml"));
+    } else if let Ok(home) = env::var("HOME") {
+        paths.push(
+            PathBuf::from(home)
+                .join(".config")
+                .join("incremint")
+                .join("config.toml"),
+        );
+    }
+    paths
+}
+
+fn load_file_config(explicit: Option<&Path>) -> Result<Option<FileConfig>, String> {
+    let path = if let Some(p) = explicit {
+        if !p.exists() {
+            return Err(format!("config file not found: {}", p.display()));
+        }
+        Some(p.to_path_buf())
+    } else {
+        default_config_paths().into_iter().find(|p| p.is_file())
+    };
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let text = fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+    let parsed: FileConfig = toml::from_str(&text)
+        .map_err(|e| format!("invalid TOML in {}: {}", path.display(), e))?;
+    Ok(Some(parsed))
+}
+
+fn apply_file_config(cfg: &mut AppConfig, fc: FileConfig) {
+    if let Some(ui) = fc.ui {
+        if let Some(v) = ui.mode {
+            cfg.ui_mode = v;
+        }
+        if let Some(v) = ui.theme {
+            cfg.theme = v;
+        }
+        if let Some(v) = ui.initial_view {
+            cfg.initial_view = v;
+        }
+        if let Some(v) = ui.click_to_open {
+            cfg.click_to_open = v;
+        }
+        if let Some(v) = ui.auto_open_seconds {
+            cfg.auto_open_seconds = v.max(0.0);
+        }
+        if let Some(v) = ui.no_final_animation {
+            cfg.no_final_animation = v;
+        }
+        if let Some(v) = ui.fast_finish_max_secs {
+            cfg.fast_finish_max_secs = v.max(0.0);
+        }
+    }
+    if let Some(audio) = fc.audio {
+        if let Some(v) = audio.enabled {
+            cfg.sfx_enabled = v;
+        }
+        if let Some(v) = audio.volume {
+            cfg.sfx_volume = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = audio.sfx_dir {
+            if !v.trim().is_empty() {
+                cfg.sfx_dir = Some(PathBuf::from(v));
+            }
+        }
+    }
+}
+
+pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
+    let mut explicit_config: Option<PathBuf> = None;
+    let mut ui_mode: Option<UiMode> = None;
+    let mut theme: Option<Theme> = None;
+    let mut initial_view: Option<ViewMode> = None;
+    let mut click_to_open: Option<bool> = None;
+    let mut auto_open_seconds: Option<f64> = None;
+    let mut no_final_animation: Option<bool> = None;
+    let mut sfx_dir: Option<PathBuf> = None;
+    let mut no_sfx = false;
+
+    let mut i = 0;
+    let mut command: Option<CommandKind> = None;
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-h" | "--help" => {
+                command = Some(CommandKind::Help);
+                break;
+            }
+            "--config" => {
+                i += 1;
+                let v = args.get(i).ok_or("--config requires a path")?;
+                explicit_config = Some(PathBuf::from(v));
+            }
+            "--ui" => {
+                i += 1;
+                let v = args.get(i).ok_or("--ui requires auto|line|off")?;
+                ui_mode = Some(match v.as_str() {
+                    "auto" => UiMode::Auto,
+                    "line" => UiMode::Line,
+                    "off" => UiMode::Off,
+                    _ => return Err(format!("invalid --ui value: {v}")),
+                });
+            }
+            "--theme" => {
+                i += 1;
+                let v = args.get(i).ok_or("--theme requires original|terminal")?;
+                theme = Some(match v.as_str() {
+                    "original" => Theme::Original,
+                    "terminal" => Theme::Terminal,
+                    _ => return Err(format!("invalid --theme value: {v}")),
+                });
+            }
+            "--view" => {
+                i += 1;
+                let v = args.get(i).ok_or("--view requires eshop|raw")?;
+                initial_view = Some(match v.as_str() {
+                    "eshop" => ViewMode::Eshop,
+                    "raw" => ViewMode::Raw,
+                    _ => return Err(format!("invalid --view value: {v}")),
+                });
+            }
+            "--click-to-open" => click_to_open = Some(true),
+            "--no-wait-click" => click_to_open = Some(false),
+            "--auto-open" => {
+                i += 1;
+                let v = args.get(i).ok_or("--auto-open requires seconds")?;
+                let secs: f64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --auto-open value: {v}"))?;
+                if !secs.is_finite() || secs < 0.0 {
+                    return Err("--auto-open must be finite and >= 0".into());
+                }
+                auto_open_seconds = Some(secs);
+            }
+            "--no-final-animation" => no_final_animation = Some(true),
+            "--sfx-dir" => {
+                i += 1;
+                let v = args.get(i).ok_or("--sfx-dir requires a directory path")?;
+                sfx_dir = Some(PathBuf::from(v));
+            }
+            "--no-sfx" => no_sfx = true,
+            "--" => {
+                let rest = &args[i + 1..];
+                if rest.is_empty() {
+                    return Err("missing command after '--'".into());
+                }
+                command = Some(CommandKind::Wrap {
+                    program: rest[0].clone(),
+                    args: rest[1..].to_vec(),
+                });
+                break;
+            }
+            "pipe" => {
+                let mut total: Option<u64> = None;
+                i += 1;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--total" => {
+                            i += 1;
+                            let v = args.get(i).ok_or("--total requires bytes")?;
+                            total = Some(
+                                v.parse::<u64>()
+                                    .map_err(|_| format!("invalid --total bytes: {v}"))?,
+                            );
+                        }
+                        "-h" | "--help" => {
+                            command = Some(CommandKind::Help);
+                            break;
+                        }
+                        other => return Err(format!("unknown pipe option: {other}")),
+                    }
+                    i += 1;
+                }
+                if command.is_none() {
+                    command = Some(CommandKind::Pipe { total });
+                }
+                break;
+            }
+            "demo" => {
+                let mut loop_mode = false;
+                let mut duration = 20.5_f64;
+                i += 1;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--loop" => loop_mode = true,
+                        "--duration" => {
+                            i += 1;
+                            let v = args.get(i).ok_or("--duration requires seconds")?;
+                            let d: f64 = v
+                                .parse()
+                                .map_err(|_| format!("invalid --duration value: {v}"))?;
+                            if !d.is_finite() || d <= 0.0 {
+                                return Err("--duration must be positive and finite".into());
+                            }
+                            duration = d;
+                        }
+                        "--theme" => {
+                            i += 1;
+                            let v = args.get(i).ok_or("--theme requires original|terminal")?;
+                            theme = Some(match v.as_str() {
+                                "original" => Theme::Original,
+                                "terminal" => Theme::Terminal,
+                                _ => return Err(format!("invalid --theme value: {v}")),
+                            });
+                        }
+                        "--ui" => {
+                            i += 1;
+                            let v = args.get(i).ok_or("--ui requires auto|line|off")?;
+                            ui_mode = Some(match v.as_str() {
+                                "auto" => UiMode::Auto,
+                                "line" => UiMode::Line,
+                                "off" => UiMode::Off,
+                                _ => return Err(format!("invalid --ui value: {v}")),
+                            });
+                        }
+                        "--click-to-open" => click_to_open = Some(true),
+                        "--no-wait-click" => click_to_open = Some(false),
+                        "--no-final-animation" => no_final_animation = Some(true),
+                        "--sfx-dir" => {
+                            i += 1;
+                            let v = args.get(i).ok_or("--sfx-dir requires a directory path")?;
+                            sfx_dir = Some(PathBuf::from(v));
+                        }
+                        "--no-sfx" => no_sfx = true,
+                        "-h" | "--help" => {
+                            command = Some(CommandKind::Help);
+                            break;
+                        }
+                        other => return Err(format!("unknown demo option: {other}")),
+                    }
+                    i += 1;
+                }
+                if command.is_none() {
+                    command = Some(CommandKind::Demo {
+                        loop_mode,
+                        duration,
+                    });
+                }
+                break;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument '{other}' (use '-- <CMD>' or 'demo' or 'pipe')"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let mut cfg = AppConfig::default();
+    if let Some(fc) = load_file_config(explicit_config.as_deref())? {
+        apply_file_config(&mut cfg, fc);
+    }
+    if let Some(v) = ui_mode {
+        cfg.ui_mode = v;
+    }
+    if let Some(v) = theme {
+        cfg.theme = v;
+    }
+    if let Some(v) = initial_view {
+        cfg.initial_view = v;
+    }
+    if let Some(v) = click_to_open {
+        cfg.click_to_open = v;
+    }
+    if let Some(v) = auto_open_seconds {
+        cfg.auto_open_seconds = v;
+    }
+    if let Some(v) = no_final_animation {
+        cfg.no_final_animation = v;
+    }
+    if let Some(dir) = sfx_dir {
+        cfg.sfx_dir = Some(dir);
+        cfg.sfx_enabled = true;
+    }
+    if no_sfx {
+        cfg.sfx_enabled = false;
+    }
+
+    Ok(ParsedCli {
+        config: cfg,
+        command: command.unwrap_or(CommandKind::Help),
+    })
+}
+
+pub fn usage_text() -> &'static str {
+    "IncreMint - 3DS eShop-style download progress wrapper
+
+USAGE:
+  incremint [OPTIONS] -- <COMMAND> [ARG ...]
+  incremint [OPTIONS] pipe [--total <BYTES>]
+  incremint [OPTIONS] demo [--loop] [--duration <SECS>]
+
+OPTIONS:
+  --config <PATH>         TOML config file path
+  --ui <auto|line|off>    Display mode (default: auto)
+  --theme <original|terminal>
+                          Color palette (default: original)
+  --view <eshop|raw>      Initial view (toggle with Tab or v)
+  --click-to-open         Wait for click/Enter/Space on wrapped gift (default)
+  --no-wait-click         Do not wait for click after wrapping
+  --auto-open <SECS>      Auto-open gift after SECS (0 = disabled)
+  --no-final-animation    Skip catch-up and wrap/open animation
+  --sfx-dir <DIR>         Enable WAV sound effects from DIR
+  --no-sfx                Disable sound effects
+  -h, --help              Show this help
+"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_wrap_command() {
+        let p = parse_cli(&s(&[
+            "--theme",
+            "terminal",
+            "--no-wait-click",
+            "--",
+            "curl.exe",
+            "-fL",
+            "https://example.org/a",
+        ]))
+        .unwrap();
+        assert_eq!(p.config.theme, Theme::Terminal);
+        assert!(!p.config.click_to_open);
+        match p.command {
+            CommandKind::Wrap { program, args } => {
+                assert_eq!(program, "curl.exe");
+                assert_eq!(args, vec!["-fL", "https://example.org/a"]);
+            }
+            _ => panic!("expected wrap"),
+        }
+    }
+
+    #[test]
+    fn parse_pipe_and_demo() {
+        let p = parse_cli(&s(&["pipe", "--total", "1234"])).unwrap();
+        assert!(matches!(p.command, CommandKind::Pipe { total: Some(1234) }));
+
+        let d = parse_cli(&s(&["demo", "--duration", "5.5", "--loop"])).unwrap();
+        match d.command {
+            CommandKind::Demo {
+                loop_mode,
+                duration,
+            } => {
+                assert!(loop_mode);
+                assert!((duration - 5.5).abs() < 1e-9);
+            }
+            _ => panic!("expected demo"),
+        }
+    }
+
+    #[test]
+    fn parse_toml_config() {
+        let fc: FileConfig = toml::from_str(
+            r#"
+[ui]
+theme = "terminal"
+click_to_open = false
+auto_open_seconds = 2.5
+
+[audio]
+enabled = true
+volume = 0.5
+sfx_dir = "sfx"
+"#,
+        )
+        .unwrap();
+        let mut cfg = AppConfig::default();
+        apply_file_config(&mut cfg, fc);
+        assert_eq!(cfg.theme, Theme::Terminal);
+        assert!(!cfg.click_to_open);
+        assert!((cfg.auto_open_seconds - 2.5).abs() < 1e-9);
+        assert!(cfg.sfx_enabled);
+        assert!((cfg.sfx_volume - 0.5).abs() < 1e-6);
+        assert_eq!(cfg.sfx_dir, Some(PathBuf::from("sfx")));
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "incremint"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "3DS eShop-style candy crane download progress wrapper"
+
+[dependencies]
+crossterm = "0.28"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+rodio = { version = "0.19", default-features = false, features = ["wav"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
