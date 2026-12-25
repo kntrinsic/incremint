@@ -52,6 +52,7 @@ pub enum Pixel {
     Empty,
     Rail,
     Rgb(u8, u8, u8),
+    Ansi(u8),
 }
 
 #[derive(Debug, Clone)]
@@ -156,7 +157,7 @@ fn blend_pixel(dst: Pixel, sr: f64, sg: f64, sb: f64, sa: f64) -> Pixel {
     }
     let (dr, dg, db) = match dst {
         Pixel::Rgb(r, g, b) => (r as f64, g as f64, b as f64),
-        Pixel::Empty | Pixel::Rail => (BG_RGB[0], BG_RGB[1], BG_RGB[2]),
+        Pixel::Empty | Pixel::Rail | Pixel::Ansi(_) => (BG_RGB[0], BG_RGB[1], BG_RGB[2]),
     };
     let inv = 1.0 - sa;
     let (r, g, b) = pack_rgb(dr * inv + sr * sa, dg * inv + sg * sa, db * inv + sb * sa);
@@ -167,7 +168,7 @@ fn blend_pixel(dst: Pixel, sr: f64, sg: f64, sb: f64, sa: f64) -> Pixel {
 fn glass_pixel(dst: Pixel, reflection: f64) -> Pixel {
     let (r, g, b) = match dst {
         Pixel::Rgb(r, g, b) => (r as f64, g as f64, b as f64),
-        Pixel::Empty | Pixel::Rail => (BG_RGB[0], BG_RGB[1], BG_RGB[2]),
+        Pixel::Empty | Pixel::Rail | Pixel::Ansi(_) => (BG_RGB[0], BG_RGB[1], BG_RGB[2]),
     };
     let (nr, ng, nb) = pack_rgb(
         r + (255.0 - r) * reflection,
@@ -712,50 +713,262 @@ fn draw_confetti(grid: &mut [Pixel], width: usize, mid: f64, clock: f64, spread:
     }
 }
 
-fn nearest_ansi16(r: u8, g: u8, b: u8) -> u8 {
-    let palette: [(u8, u8, u8); 16] = [
-        (0, 0, 0),
-        (170, 0, 0),
-        (0, 170, 0),
-        (170, 120, 0),
-        (0, 85, 190),
-        (170, 0, 170),
-        (0, 170, 170),
-        (190, 190, 190),
-        (95, 95, 95),
-        (255, 85, 85),
-        (85, 255, 85),
-        (255, 220, 85),
-        (85, 170, 255),
-        (255, 85, 170),
-        (85, 255, 255),
-        (255, 255, 255),
-    ];
-    let mut best = 15_u8;
-    let mut best_d = i32::MAX;
-    for (idx, (pr, pg, pb)) in palette.iter().enumerate() {
-        let dr = r as i32 - *pr as i32;
-        let dg = g as i32 - *pg as i32;
-        let db = b as i32 - *pb as i32;
-        let d = dr * dr * 3 + dg * dg * 4 + db * db * 2;
-        if d < best_d {
-            best_d = d;
-            best = idx as u8;
+fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
+    let mut grid = vec![Pixel::Empty; width * BASE_HEIGHT];
+    let mid = width / 2;
+    let mid_f = mid as f64;
+
+    const CANDY_ANSI: [(u8, u8); 5] = [(1, 9), (2, 10), (6, 14), (3, 11), (5, 13)];
+    const CONFETTI_ANSI: [u8; 5] = [9, 10, 14, 11, 13];
+    const GLINT_ANSI: u8 = 15;
+    const BOX_EDGE_ANSI: u8 = 7;
+    const BOX_HI_ANSI: u8 = 15;
+    const LIQ_TOP_ANSI: u8 = 11;
+    const LIQ_UP_ANSI: u8 = 11;
+    const LIQ_LOW_ANSI: u8 = 3;
+    const GIFT_TOP_ANSI: u8 = 15;
+    const GIFT_BOT_ANSI: u8 = 11;
+    const RIBBON_ANSI: u8 = 3;
+    const BOW_MAIN_ANSI: u8 = 9;
+    const BOW_SHADOW_ANSI: u8 = 1;
+
+    let put = |g: &mut [Pixel], x: i32, y: i32, c: u8, clip_y: Option<i32>| {
+        if x >= 0 && x < width as i32 && y >= 0 && y < BASE_HEIGHT as i32 {
+            if clip_y.map_or(true, |cy| y <= cy) {
+                g[y as usize * width + x as usize] = Pixel::Ansi(c);
+            }
+        }
+    };
+
+    let draw_candy_ansi = |g: &mut [Pixel], cx: f64, cy: f64, shape: usize, pal: usize, clip_y: Option<i32>| {
+        let (top_c, bot_c) = CANDY_ANSI[pal % 5];
+        let (gx, gy) = [(-2.0_f64, -2.0_f64), (-2.0, -2.0), (-1.0, -1.0), (-2.0, -2.0), (-1.0, -2.0)][shape % 5];
+        let ix = cx.round() as i32;
+        let iy = cy.round() as i32;
+        for dy in -5..=5 {
+            for dx in -5..=5 {
+                let nx = dx as f64 / CANDY_RADIUS;
+                let ny = dy as f64 / CANDY_RADIUS;
+                if candy_sdf(shape, nx, ny) <= 0.0 {
+                    let c = if (dx as f64 - gx).powi(2) + (dy as f64 - gy).powi(2) <= 0.6 {
+                        GLINT_ANSI
+                    } else if ny < 0.0 {
+                        top_c
+                    } else {
+                        bot_c
+                    };
+                    put(g, ix + dx, iy + dy, c, clip_y);
+                }
+            }
+        }
+    };
+
+    // 1. Fixed rail + cranes + hanging candies
+    if scene.show_rail {
+        let rail_off = RAIL_Y_INT * width;
+        for x in 0..width {
+            grid[rail_off + x] = Pixel::Rail;
+        }
+        for j in 0..4 {
+            let (hx, hy) = scene.hooks[j];
+            let ix = hx.round() as i32;
+            let iy = hy.round() as i32;
+            put(&mut grid, ix, iy + 2, 8, None);
+            put(&mut grid, ix, iy + 3, 7, None);
+            put(&mut grid, ix, iy + 4, 8, None);
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    if (dx as f64).hypot(dy as f64) <= 1.85 {
+                        let c = if dx <= 0 && dy <= 0 { 11 } else { 3 };
+                        put(&mut grid, ix + dx, iy + dy, c, None);
+                    }
+                }
+            }
+            if scene.hanging[j] {
+                draw_candy_ansi(
+                    &mut grid,
+                    hx + scene.sway_x,
+                    hy + HANG_OFFSET,
+                    (scene.batch + j) % 5,
+                    (scene.batch * 2 + j) % 5,
+                    None,
+                );
+            }
         }
     }
-    best
+
+    let surface_y = LIQUID_BOTTOM + (LIQUID_TOP - LIQUID_BOTTOM) * (scene.fill_level / 20.0);
+    let open = scene.open_progress.clamp(0.0, 1.0);
+    let box_offset_y = if scene.waiting_click {
+        (scene.anim_time * 5.0).sin() * 0.55
+    } else {
+        0.0
+    };
+
+    // 2. Falling candies clipped at liquid surface
+    let clip_y = surface_y.floor() as i32;
+    for f in &scene.falling {
+        if !f.landed {
+            let age = (f.elapsed / FALL).clamp(0.0, 1.0);
+            let y = f.start_y + (surface_y - f.start_y) * age * age;
+            draw_candy_ansi(&mut grid, mid_f, y, f.shape, f.palette, Some(clip_y));
+        }
+    }
+
+    // 3. Liquid fill (transparent empty box above surface)
+    let x_start = mid.saturating_sub(BOX_HALF_W as usize);
+    let x_end = (mid + BOX_HALF_W as usize).min(width.saturating_sub(1));
+    if scene.fill_level > 0.0 && open < 0.05 {
+        for y in 0..BASE_HEIGHT {
+            let py = y as f64 - BOX_CY;
+            let depth_from_surf = y as f64 + 0.5 - surface_y;
+            if depth_from_surf <= 0.0 {
+                continue;
+            }
+            for x in x_start..=x_end {
+                let px = x as f64 - mid_f;
+                if sd_rounded_box(px, py, INNER_HALF_W, INNER_HALF_H, INNER_RADIUS) <= 0.0 {
+                    let c = if depth_from_surf < 1.55 {
+                        LIQ_TOP_ANSI
+                    } else if py < 0.0 {
+                        LIQ_UP_ANSI
+                    } else {
+                        LIQ_LOW_ANSI
+                    };
+                    grid[y * width + x] = Pixel::Ansi(c);
+                }
+            }
+        }
+    }
+
+    // 3b. Wrapped gift icon (splits open on open_progress > 0)
+    if let Some(finish) = scene.wrap_elapsed {
+        let split_dx = open * 6.5;
+        let split_dy = -open * 3.0;
+        let v_prog = smoothstep(0.0, 0.28, finish);
+        let h_prog = smoothstep(0.05, 0.30, finish);
+        let bow_show = finish >= 0.12;
+        if open < 0.90 {
+            for y in 0..BASE_HEIGHT {
+                let ly = y as f64 - (GIFT_CY + box_offset_y);
+                for x in x_start..=x_end {
+                    let lx = x as f64 - mid_f;
+                    if sd_rounded_box(lx, ly, GIFT_HALF_W, GIFT_HALF_H, GIFT_RADIUS) <= 0.0 {
+                        let mut c = if ly < 0.0 { GIFT_TOP_ANSI } else { GIFT_BOT_ANSI };
+                        let ax = lx.abs();
+                        if ax <= 1.0 && (8.0 - ly) <= 17.0 * v_prog {
+                            c = RIBBON_ANSI;
+                        }
+                        if ly.abs() <= 1.0 && (8.0 - ax) <= 9.0 * h_prog {
+                            c = RIBBON_ANSI;
+                        }
+                        if bow_show {
+                            if ly > 1.0 && ly < 7.2 {
+                                let tail = (ax - (ly * 0.83 + 1.12)).abs() - 1.96;
+                                if tail.max((ax - 5.7).min(ly - 5.1)) <= 0.0 {
+                                    c = BOW_MAIN_ANSI;
+                                }
+                            }
+                            let u = (ax - 4.1) / 3.85;
+                            let h = (1.0 - u * u).max(0.0).sqrt();
+                            let top_b = -0.65 - 3.1 * h - 1.15 * u;
+                            let bot_b = 0.25 + 1.05 * h - 0.3 * u;
+                            if u.abs() < 1.02 && ly >= top_b && ly <= bot_b {
+                                c = if ly > -1.04 * h - 0.26 * u {
+                                    BOW_SHADOW_ANSI
+                                } else {
+                                    BOW_MAIN_ANSI
+                                };
+                            }
+                            let knot = sd_rounded_box(ax, ly + 0.1, 1.55, 1.85, 0.72);
+                            if knot < 0.53 {
+                                c = BOW_SHADOW_ANSI;
+                            }
+                            if knot < 0.0 {
+                                c = BOW_MAIN_ANSI;
+                            }
+                        }
+                        let tx = if open > 0.01 {
+                            let side = if lx < 0.0 { -1.0 } else { 1.0 };
+                            (x as f64 + side * split_dx).round() as i32
+                        } else {
+                            x as i32
+                        };
+                        let ty = if open > 0.01 {
+                            (y as f64 + split_dy * (1.0 - (ly + GIFT_HALF_H) / (2.0 * GIFT_HALF_H))).round() as i32
+                        } else {
+                            y as i32
+                        };
+                        put(&mut grid, tx, ty, c, None);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Transparent glass box rim & highlights on top (no dark background fill!)
+    if open < 0.85 {
+        for y in 0..BASE_HEIGHT {
+            let py = y as f64 - BOX_CY;
+            let shift = if open > 0.01 {
+                ((py.signum()) * open * 4.0).round() as i32
+            } else {
+                0
+            };
+            for x in x_start..=x_end {
+                let px = x as f64 - mid_f;
+                let depth = -sd_rounded_box(px, py, BOX_HALF_W, BOX_HALF_H, BOX_RADIUS);
+                if (0.0..=1.15).contains(&depth) {
+                    let is_hi = scene.pulse_hint
+                        || (px + 9.3).powi(2) + (py + 9.4).powi(2) < 7.0
+                        || (py < -9.5 && px > -8.0 && px < 2.0)
+                        || (py > 10.5 && px.abs() < 6.0);
+                    put(
+                        &mut grid,
+                        x as i32,
+                        y as i32 + shift,
+                        if is_hi { BOX_HI_ANSI } else { BOX_EDGE_ANSI },
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Confetti (using Red, Green, Cyan, Yellow, Magenta)
+    let draw_confetti_ansi = |g: &mut [Pixel], clock: f64, spread: f64| {
+        for (i, c) in confetti_list().iter().enumerate() {
+            let ct = clock - c.delay * 0.6;
+            if ct <= 0.0 || ct > 2.3 {
+                continue;
+            }
+            let fx = mid_f + c.side * 10.0 + c.vx * spread * ct + c.sway_amp * (c.sway_freq * ct + c.phase).sin();
+            let fy = 28.0 + c.vy * spread * ct + 0.5 * c.gravity * ct * ct;
+            put(g, fx.round() as i32, fy.round() as i32, CONFETTI_ANSI[i % 5], None);
+        }
+    };
+    if let Some(finish) = scene.wrap_elapsed {
+        if (1.0..3.8).contains(&finish) {
+            draw_confetti_ansi(&mut grid, finish - 1.0, 1.0);
+        }
+    }
+    if open > 0.0 && open < 0.98 {
+        draw_confetti_ansi(&mut grid, open * 1.4, 1.25);
+    }
+
+    grid
 }
 
 #[inline]
 fn resolve_color(p: Pixel, theme: Theme) -> Option<ColorKey> {
-    let (r, g, b) = match p {
-        Pixel::Rail => RAIL_RGB,
-        Pixel::Rgb(r, g, b) => (r, g, b),
-        Pixel::Empty => return None,
-    };
-    match theme {
-        Theme::Original => Some(ColorKey::Rgb(r, g, b)),
-        Theme::Terminal => Some(ColorKey::Ansi16(nearest_ansi16(r, g, b))),
+    match p {
+        Pixel::Empty => None,
+        Pixel::Rail => match theme {
+            Theme::Original => Some(ColorKey::Rgb(RAIL_RGB.0, RAIL_RGB.1, RAIL_RGB.2)),
+            Theme::Terminal => Some(ColorKey::Ansi16(3)),
+        },
+        Pixel::Rgb(r, g, b) => Some(ColorKey::Rgb(r, g, b)),
+        Pixel::Ansi(idx) => Some(ColorKey::Ansi16(idx)),
     }
 }
 
@@ -854,7 +1067,10 @@ pub fn render_to_ansi(scene: &Scene, term_cols: u16, term_rows: u16, theme: Them
 
     let max_art_rows = (term_rows as usize).saturating_sub(1).clamp(10, BASE_HEIGHT / 2);
     let target_even = (max_art_rows * 2).min(BASE_HEIGHT);
-    let grid = render_pixels_flat(scene, width);
+    let grid = match theme {
+        Theme::Original => render_pixels_flat(scene, width),
+        Theme::Terminal => render_pixels_terminal(scene, width),
+    };
 
     let actual_art_rows = target_even / 2;
     let mut lines = Vec::with_capacity(actual_art_rows);
@@ -978,7 +1194,9 @@ mod tests {
 
         let f_term = render_to_ansi(&s, 90, 25, Theme::Terminal);
         assert_eq!(f_term.lines.len(), 24);
-        assert!(!f_term.lines[0].contains("38;2;"));
+        assert!(f_term.lines.iter().all(|l| !l.contains("38;2;") && !l.contains("48;2;")));
+        // Empty box interior should stay transparent (no forced black 0/40 fill).
+        assert!(f_term.lines.iter().all(|l| !l.contains("\x1b[30m") && !l.contains("\x1b[40m")));
 
         let f_compact = render_to_ansi(&s, 60, 16, Theme::Original);
         assert_eq!(f_compact.lines.len(), 15);
