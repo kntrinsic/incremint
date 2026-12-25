@@ -1,5 +1,8 @@
 use crate::config::{SizeMode, Theme};
-use crate::motion::{FALL, HANG_OFFSET, PERIOD, RAIL_Y, RELEASE, candy_sway, positions, release_height};
+use crate::motion::{
+    FALL, HANG_OFFSET, P03_SQ_RATIO, PERIOD, Pattern, RAIL_Y, candy_sway, positions, release_dx,
+    release_height_for, release_times,
+};
 use crate::state::{FallingCandy, Scene};
 use crossterm::style::Color;
 use std::collections::HashMap;
@@ -572,6 +575,7 @@ pub fn render_pixels_flat(scene: &Scene, width: usize) -> Vec<Pixel> {
     }
 
     // Falling candies behind front glass
+    let gap = gap_for_width(width);
     let clip_y = surface_y.floor() as i32;
     for f in &scene.falling {
         if !f.landed {
@@ -580,7 +584,7 @@ pub fn render_pixels_flat(scene: &Scene, width: usize) -> Vec<Pixel> {
             blit(
                 &mut grid,
                 width,
-                mid as f64,
+                mid as f64 + f.start_dx * gap,
                 y,
                 candy_sprite(f.shape, f.palette),
                 Some(clip_y),
@@ -807,12 +811,20 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
     };
 
     // 2. Falling candies clipped at liquid surface
+    let gap = gap_for_width(width);
     let clip_y = surface_y.floor() as i32;
     for f in &scene.falling {
         if !f.landed {
             let age = (f.elapsed / FALL).clamp(0.0, 1.0);
             let y = f.start_y + (surface_y - f.start_y) * age * age;
-            draw_candy_ansi(&mut grid, mid_f, y, f.shape, f.palette, Some(clip_y));
+            draw_candy_ansi(
+                &mut grid,
+                mid_f + f.start_dx * gap,
+                y,
+                f.shape,
+                f.palette,
+                Some(clip_y),
+            );
         }
     }
 
@@ -1394,16 +1406,35 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, theme: Theme) -> RenderedF
         }
         let sway_dx = (scene.sway_x * 0.5).round() as i32;
         let full_w = (term_cols as usize).saturating_sub(1).clamp(35, 89) as f64;
-        let scale_x = if full_w > 1.0 {
-            (width as f64) / full_w
-        } else {
-            1.0
-        };
-        let full_mid = full_w / 2.0;
-        let is_top = scene.batch == 2;
-        for j in 0..4 {
+        let full_gap = gap_for_width(full_w as usize);
+        let mini_gap = ((mid_i - 2) / 6).clamp(3, 4) as f64;
+        let scale_x = mini_gap / full_gap;
+        let full_mid = (full_w as usize / 2) as f64;
+        let pat = Pattern::for_batch(scene.batch);
+        let is_top = pat == Pattern::Top;
+        let is_split = pat == Pattern::SplitCenter;
+        // Draw in reverse order so j=1 sits in front at center (mid) during P03 squeeze,
+        // immediately revealing j=2 right after j=1 drops.
+        for j in (0..4).rev() {
             let (hx, hy) = scene.hooks[j];
-            let mx = (mid as f64 + (hx - full_mid) * scale_x).round() as i32;
+            let d_full = hx - full_mid;
+            let mx = if is_split {
+                let sign = if j < 2 { 1.0 } else { -1.0 };
+                let abs_d = d_full.abs();
+                let m_norm = [1.5, 0.5, 0.5, 1.5][j] * mini_gap;
+                let m_sq = [1.0, 0.0, 0.0, 1.0][j];
+                let d_norm = [1.5, 0.5, 0.5, 1.5][j] * full_gap;
+                let d_sq = d_norm * P03_SQ_RATIO;
+                let mag = if abs_d <= d_norm {
+                    let u = ((abs_d - d_sq) / (d_norm - d_sq)).max(0.0);
+                    m_sq + (m_norm - m_sq) * u
+                } else {
+                    m_norm + (abs_d - d_norm) * scale_x
+                };
+                (mid as f64 + sign * mag).round() as i32
+            } else {
+                (mid as f64 + d_full * scale_x).round() as i32
+            };
             if mx < 0 || mx >= width as i32 {
                 continue;
             }
@@ -1444,7 +1475,8 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, theme: Theme) -> RenderedF
                 };
                 put(&mut grid, mx, 0, '●', Some(pulley_fg), None);
                 if scene.hanging[j] {
-                    put(&mut grid, mx + sway_dx, 1, glyph, Some(fg), None);
+                    let dx = if is_split { 0 } else { sway_dx };
+                    put(&mut grid, mx + dx, 1, glyph, Some(fg), None);
                 }
             }
         }
@@ -1513,7 +1545,7 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, theme: Theme) -> RenderedF
         }
     }
 
-    // Falling candies (rows 1 -> 2 -> 3)
+    // Falling candies (rows 1 -> 2 -> 3); P03 drops inside box opening [+1, 0, 0, -1]
     for f in &scene.falling {
         if !f.landed {
             let age = (f.elapsed / FALL).clamp(0.0, 1.0);
@@ -1525,9 +1557,14 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, theme: Theme) -> RenderedF
                 3
             };
             if fy < 3 || scene.fill_level < 10.0 {
+                let fx = if Pattern::for_batch(f.batch) == Pattern::SplitCenter {
+                    mid_i + [1, 0, 0, -1][f.j.min(3)]
+                } else {
+                    mid_i
+                };
                 let glyph = SHAPES[(f.batch * 4 + f.j) % SHAPES.len()];
                 let fg = pal.candies[f.palette % 5];
-                put(&mut grid, mid_i, fy, glyph, Some(fg), None);
+                put(&mut grid, fx, fy, glyph, Some(fg), None);
             }
         }
     }
@@ -1611,16 +1648,18 @@ pub fn demo_scene(seconds: f64, width: usize) -> Scene {
     let gap = gap_for_width(width);
     let show_rail = seconds < fill_duration - 0.12;
     let hooks = positions(batch, t, width as f64, gap, RAIL_Y);
+    let batch_rels = release_times(batch);
     let mut hanging = [false; 4];
     for j in 0..4 {
-        hanging[j] = t < RELEASE[j];
+        hanging[j] = t < batch_rels[j];
     }
 
     let mut fill_level = 0.0;
     let mut falling = Vec::new();
     for k in 0..5 {
         let k_base = k as f64 * PERIOD;
-        for (j, &rel) in RELEASE.iter().enumerate() {
+        let k_rels = release_times(k);
+        for (j, &rel) in k_rels.iter().enumerate() {
             let elapsed = seconds - (k_base + rel + FALL);
             if elapsed >= 0.20 {
                 fill_level += 1.0;
@@ -1636,7 +1675,8 @@ pub fn demo_scene(seconds: f64, width: usize) -> Scene {
                         j,
                         shape: (k + j) % 5,
                         palette: (k * 2 + j) % 5,
-                        start_y: release_height(j),
+                        start_dx: release_dx(k, j),
+                        start_y: release_height_for(k, j),
                         elapsed: t - rel,
                         landed: false,
                         rise_elapsed: 0.0,
@@ -1718,9 +1758,16 @@ mod tests {
         assert_eq!(f_wrap.lines.len(), 5);
         assert!(f_wrap.lines.iter().any(|l| l.contains('⋈')));
 
-        let f_top = render_to_ansi(&demo_scene(PERIOD * 2.0 + 0.37, 60), 60, 10, Theme::Ansi16, SizeMode::Mini);
+        let f_top = render_to_ansi(&demo_scene(PERIOD * 2.0 + 0.13, 60), 60, 10, Theme::Ansi16, SizeMode::Mini);
         assert_eq!(f_top.lines.len(), 5);
         assert!(f_top.lines.iter().any(|l| l.contains('•')));
+
+        let p03_scene = demo_scene(PERIOD * 3.0 + 1.25, 89);
+        assert_eq!(p03_scene.batch, 3);
+        assert!(!p03_scene.falling.is_empty());
+        assert!((p03_scene.falling[0].start_dx - 0.48).abs() < 1e-6);
+        let f_p03_mini = render_to_ansi(&p03_scene, 60, 10, Theme::Ansi16, SizeMode::Mini);
+        assert_eq!(f_p03_mini.lines.len(), 5);
     }
 
     #[test]

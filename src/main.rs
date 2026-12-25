@@ -8,7 +8,7 @@ mod terminal;
 
 use adapters::{RawLog, detect_adapter, pipe, prepare_args, read_stderr_loop};
 use config::{AppConfig, CommandKind, UiMode, ViewMode, parse_cli, usage_text};
-use motion::{PERIOD, RELEASE};
+use motion::{PERIOD, Pattern, release_times};
 use render::{demo_scene, gap_for_width, render_to_ansi};
 use sfx::{SfxEvent, SfxPlayer};
 use state::{JobPhase, LiveState, ProgressInput};
@@ -99,6 +99,8 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
         if phase_t < fill_dur {
             let batch = ((phase_t / PERIOD) as usize).min(4);
             let bt = phase_t - batch as f64 * PERIOD;
+            let rels = release_times(batch);
+            let is_split = Pattern::for_batch(batch) == Pattern::SplitCenter;
             if batch != prev_batch {
                 prev_batch = batch;
                 chain_fired = [false; 4];
@@ -108,18 +110,23 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
                     wrap_fired = false;
                     complete_fired = false;
                 }
-                sfx.play(if batch % 2 == 0 {
-                    SfxEvent::SlideInRight
+                if is_split {
+                    sfx.play(SfxEvent::SlideInRight);
+                    sfx.play(SfxEvent::SlideInLeft);
                 } else {
-                    SfxEvent::SlideInLeft
-                });
+                    sfx.play(if batch % 2 == 0 {
+                        SfxEvent::SlideInRight
+                    } else {
+                        SfxEvent::SlideInLeft
+                    });
+                }
             }
             for j in 0..4 {
-                if !drop_fired[j] && bt >= RELEASE[j] {
+                if !drop_fired[j] && bt >= rels[j] {
                     drop_fired[j] = true;
                     sfx.play(SfxEvent::Drop);
                 }
-                if j > 0 && !chain_fired[j] && bt >= RELEASE[j - 1] + 0.04 {
+                if !is_split && j > 0 && !chain_fired[j] && bt >= rels[j - 1] + 0.04 {
                     chain_fired[j] = true;
                     sfx.play(if batch % 2 == 0 {
                         SfxEvent::ChainRight
@@ -128,13 +135,18 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
                     });
                 }
             }
-            if !exit_fired && bt >= 2.36 {
+            if !exit_fired && bt >= 2.31 {
                 exit_fired = true;
-                sfx.play(if batch % 2 == 0 {
-                    SfxEvent::SlideOutRight
+                if is_split {
+                    sfx.play(SfxEvent::SlideOutRight);
+                    sfx.play(SfxEvent::SlideOutLeft);
                 } else {
-                    SfxEvent::SlideOutLeft
-                });
+                    sfx.play(if batch % 2 == 0 {
+                        SfxEvent::SlideOutRight
+                    } else {
+                        SfxEvent::SlideOutLeft
+                    });
+                }
             }
         } else {
             if !wrap_fired {

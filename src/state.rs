@@ -1,4 +1,7 @@
-use crate::motion::{FALL, HANG_OFFSET, RAIL_Y, RELEASE, idle_sway, live_positions, release_dip};
+use crate::motion::{
+    FALL, HANG_OFFSET, Pattern, RAIL_Y, RELEASE, idle_sway, live_positions, release_dip,
+    release_dx,
+};
 use crate::sfx::SfxEvent;
 use std::collections::VecDeque;
 
@@ -38,6 +41,7 @@ pub struct FallingCandy {
     pub j: usize,
     pub shape: usize,
     pub palette: usize,
+    pub start_dx: f64,
     pub start_y: f64,
     pub elapsed: f64,
     pub landed: bool,
@@ -364,17 +368,24 @@ impl LiveState {
         }
 
         // Advance batch entry / exit / release queue
+        let is_split = Pattern::for_batch(self.batch) == Pattern::SplitCenter;
         if self.batch_exit_u > 0.0 {
             if !self.exit_sfx_played {
-                let ev = if self.batch % 2 == 0 {
-                    SfxEvent::SlideOutRight
+                if is_split {
+                    self.pending_sfx.push_back(SfxEvent::SlideOutRight);
+                    self.pending_sfx.push_back(SfxEvent::SlideOutLeft);
                 } else {
-                    SfxEvent::SlideOutLeft
-                };
-                self.pending_sfx.push_back(ev);
+                    let ev = if self.batch % 2 == 0 {
+                        SfxEvent::SlideOutRight
+                    } else {
+                        SfxEvent::SlideOutLeft
+                    };
+                    self.pending_sfx.push_back(ev);
+                }
                 self.exit_sfx_played = true;
             }
-            self.batch_exit_u += eff_dt / 0.55;
+            let exit_dur = if is_split { 0.40 } else { 0.50 };
+            self.batch_exit_u += eff_dt / exit_dur;
             if self.batch_exit_u >= 1.0 {
                 self.batch_exit_u = 0.0;
                 self.batch_entry_u = 0.0;
@@ -387,46 +398,55 @@ impl LiveState {
             }
         } else if self.batch_entry_u < 1.0 {
             if !self.slide_sfx_played {
-                let ev = if self.batch % 2 == 0 {
-                    SfxEvent::SlideInRight
+                if is_split {
+                    self.pending_sfx.push_back(SfxEvent::SlideInRight);
+                    self.pending_sfx.push_back(SfxEvent::SlideInLeft);
                 } else {
-                    SfxEvent::SlideInLeft
-                };
-                self.pending_sfx.push_back(ev);
-                self.slide_sfx_played = true;
-            }
-            self.batch_entry_u = (self.batch_entry_u + eff_dt / 0.50).min(1.0);
-        } else {
-            // Smoothly slide active hook toward current consumed index
-            let goal_p = (self.batch_consumed as f64).min(3.0);
-            let diff = goal_p - self.batch_p;
-            if diff.abs() > 0.01 {
-                if self.batch_consumed > 0
-                    && self.batch_consumed < 4
-                    && !self.chain_sfx_played[self.batch_consumed]
-                {
                     let ev = if self.batch % 2 == 0 {
-                        SfxEvent::ChainRight
+                        SfxEvent::SlideInRight
                     } else {
-                        SfxEvent::ChainLeft
+                        SfxEvent::SlideInLeft
                     };
                     self.pending_sfx.push_back(ev);
-                    self.chain_sfx_played[self.batch_consumed] = true;
                 }
-                let step = eff_dt * 5.0;
-                if diff.abs() <= step {
-                    self.batch_p = goal_p;
+                self.slide_sfx_played = true;
+            }
+            let entry_dur = if is_split { 1.13 } else { 0.37 };
+            self.batch_entry_u = (self.batch_entry_u + eff_dt / entry_dur).min(1.0);
+        } else {
+            // Smoothly slide active hook toward current consumed index (SplitCenter stays fixed)
+            if !is_split {
+                let goal_p = (self.batch_consumed as f64).min(3.0);
+                let diff = goal_p - self.batch_p;
+                if diff.abs() > 0.01 {
+                    if self.batch_consumed > 0
+                        && self.batch_consumed < 4
+                        && !self.chain_sfx_played[self.batch_consumed]
+                    {
+                        let ev = if self.batch % 2 == 0 {
+                            SfxEvent::ChainRight
+                        } else {
+                            SfxEvent::ChainLeft
+                        };
+                        self.pending_sfx.push_back(ev);
+                        self.chain_sfx_played[self.batch_consumed] = true;
+                    }
+                    let step = eff_dt * 5.0;
+                    if diff.abs() <= step {
+                        self.batch_p = goal_p;
+                    } else {
+                        self.batch_p += diff.signum() * step;
+                    }
                 } else {
-                    self.batch_p += diff.signum() * step;
+                    self.batch_p = goal_p;
                 }
-            } else {
-                self.batch_p = goal_p;
             }
 
+            let aligned = is_split || (self.batch_p - self.batch_consumed as f64).abs() < 0.08;
             if self.released < self.target_steps
                 && self.batch_consumed < 4
                 && self.release_cooldown <= 0.0
-                && (self.batch_p - self.batch_consumed as f64).abs() < 0.08
+                && aligned
             {
                 let j = self.batch_consumed;
                 let idx = self.released;
@@ -439,6 +459,7 @@ impl LiveState {
                     j,
                     shape: (self.batch + j) % 5,
                     palette: (self.batch * 2 + j) % 5,
+                    start_dx: release_dx(self.batch, j),
                     start_y: RAIL_Y + HANG_OFFSET + 1.0,
                     elapsed: 0.0,
                     landed: false,
@@ -500,7 +521,7 @@ impl LiveState {
             self.phase,
             JobPhase::Wrapping | JobPhase::WaitingClick | JobPhase::Opening | JobPhase::Finished
         );
-        let sway_x = if self.batch == 2 {
+        let sway_x = if matches!(Pattern::for_batch(self.batch), Pattern::Top | Pattern::SplitCenter) {
             0.0
         } else if self.batch_entry_u < 1.0 {
             let d = if self.batch % 2 == 0 { 1.0 } else { -1.0 };

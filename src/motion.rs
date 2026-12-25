@@ -1,35 +1,103 @@
 use std::f64::consts::PI;
 
 pub const RELEASE: [f64; 4] = [1.0, 116.0 / 90.0, 135.0 / 90.0, 152.0 / 90.0];
-pub const FALL: f64 = 0.18;
+// Exact 30 Hz timings from scene3d/data/candy_00.json, bar_00.json, group.py, and early_exit.py
+pub const FALL: f64 = 4.0 / 30.0;
+pub const ENTRY_LR: f64 = 11.0 / 30.0;
+pub const ENTRY_TOP: f64 = 9.0 / 30.0;
+pub const EXIT_START: f64 = (164.0 / 3.0 + (99.0 - 164.0 / 3.0) / 3.0) / 30.0;
+pub const EXIT_END: f64 = EXIT_START + 15.0 / 30.0;
 pub const PERIOD: f64 = 3.2;
 pub const RAIL_Y: f64 = 6.0;
 pub const HANG_OFFSET: f64 = 8.0;
+
+// P03 (SplitCenter) exact 30 Hz phase boundaries from bar_00.json + group.py 1/3 intervals
+pub const P03_ENTRY_OVER: f64 = 12.0 / 30.0;
+pub const P03_ENTRY_END: f64 = 14.0 / 30.0;
+pub const P03_HOLD_END: f64 = 26.0 / 30.0;
+pub const P03_SQUEEZE_END: f64 = 34.0 / 30.0;
+pub const P03_DROP0: f64 = 36.0 / 30.0;
+pub const P03_RELEASE: [f64; 4] = [
+    P03_DROP0,
+    P03_DROP0 + 26.0 / 90.0,
+    P03_DROP0 + 45.0 / 90.0,
+    P03_DROP0 + 62.0 / 90.0,
+];
+pub const P03_EXIT_START: f64 = P03_RELEASE[3] + FALL + 8.0 / 30.0;
+pub const P03_EXIT_DUR: f64 = 12.0 / 30.0;
+pub const P03_SQ_RATIO: f64 = 16.0 / 50.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pattern {
+    LeftToRight,
+    RightToLeft,
+    Top,
+    SplitCenter,
+}
+
+impl Pattern {
+    pub fn for_batch(batch: usize) -> Self {
+        match batch % 5 {
+            1 => Pattern::RightToLeft,
+            2 => Pattern::Top,
+            3 => Pattern::SplitCenter,
+            _ => Pattern::LeftToRight,
+        }
+    }
+}
 
 pub fn smooth(t: f64, a: f64, b: f64, v0: f64, v1: f64) -> f64 {
     let u = ((t - a) / (b - a)).clamp(0.0, 1.0);
     v0 + (v1 - v0) * u * u * (3.0 - 2.0 * u)
 }
 
-fn progress(t: f64, p0: f64, p1: f64) -> f64 {
-    let keys = [
-        (0.0, p0),
-        (0.55, 0.0),
-        (RELEASE[0], 0.0),
-        (RELEASE[1], 1.0),
-        (RELEASE[2], 2.0),
-        (RELEASE[3], 3.0),
-        (2.36, 3.0),
-        (3.05, p1),
-    ];
-    for w in keys.windows(2) {
-        let (a, va) = w[0];
-        let (b, vb) = w[1];
-        if t <= b {
-            return smooth(t, a, b, va, vb);
-        }
+pub fn ease_out_quad(t: f64, a: f64, b: f64, v0: f64, v1: f64) -> f64 {
+    let u = ((t - a) / (b - a)).clamp(0.0, 1.0);
+    let inv = 1.0 - u;
+    v0 + (v1 - v0) * (1.0 - inv * inv)
+}
+
+pub fn ease_in_quad(t: f64, a: f64, b: f64, v0: f64, v1: f64) -> f64 {
+    let u = ((t - a) / (b - a)).clamp(0.0, 1.0);
+    v0 + (v1 - v0) * (u * u)
+}
+
+pub fn release_times(batch: usize) -> [f64; 4] {
+    if Pattern::for_batch(batch) == Pattern::SplitCenter {
+        P03_RELEASE
+    } else {
+        RELEASE
     }
-    p1
+}
+
+/// Normalized X release offset (in `gap` units) from center for candy `j`.
+pub fn release_dx(batch: usize, j: usize) -> f64 {
+    if Pattern::for_batch(batch) == Pattern::SplitCenter {
+        const NORM: [f64; 4] = [1.5, 0.5, -0.5, -1.5];
+        NORM[j.min(3)] * P03_SQ_RATIO
+    } else {
+        0.0
+    }
+}
+
+fn progress(t: f64, p0: f64, p1: f64) -> f64 {
+    if t <= ENTRY_LR {
+        ease_out_quad(t, 0.0, ENTRY_LR, p0, 0.0)
+    } else if t <= RELEASE[0] {
+        0.0
+    } else if t <= RELEASE[1] {
+        smooth(t, RELEASE[0], RELEASE[1], 0.0, 1.0)
+    } else if t <= RELEASE[2] {
+        smooth(t, RELEASE[1], RELEASE[2], 1.0, 2.0)
+    } else if t <= RELEASE[3] {
+        smooth(t, RELEASE[2], RELEASE[3], 2.0, 3.0)
+    } else if t <= EXIT_START {
+        3.0
+    } else if t <= EXIT_END {
+        ease_in_quad(t, EXIT_START, EXIT_END, 3.0, p1)
+    } else {
+        p1
+    }
 }
 
 /// Vertical hook dip during candy release (matching bar_00.json curves).
@@ -53,26 +121,50 @@ pub fn release_dip(t: f64) -> f64 {
     dy
 }
 
+pub fn release_dip_for(batch: usize, t: f64) -> f64 {
+    if Pattern::for_batch(batch) != Pattern::SplitCenter {
+        return release_dip(t);
+    }
+    let mut dy = 0.0;
+    for &r in &P03_RELEASE {
+        if (r - 0.06..r + 0.03).contains(&t) {
+            dy += smooth(t, r - 0.06, r + 0.03, 0.0, 1.4);
+        } else if (r + 0.03..r + 0.13).contains(&t) {
+            dy += smooth(t, r + 0.03, r + 0.13, 1.4, 0.0);
+        }
+    }
+    dy
+}
+
 /// Start free fall at the actual hook dip while keeping the rail fixed.
+#[allow(dead_code)]
 pub fn release_height(index: usize) -> f64 {
     RAIL_Y + release_dip(RELEASE[index.min(3)]) + HANG_OFFSET
 }
 
+pub fn release_height_for(batch: usize, index: usize) -> f64 {
+    let rels = release_times(batch);
+    RAIL_Y + release_dip_for(batch, rels[index.min(3)]) + HANG_OFFSET
+}
+
 /// Horizontal pendulum lag and damped overshoot (matching crane_00.json).
 pub fn candy_sway(batch: usize, t: f64) -> f64 {
-    if batch == 2 {
-        return 0.0;
-    }
-    let d = if batch % 2 == 0 { 1.0 } else { -1.0 };
-    if t < 0.42 {
-        -d * 1.4
-    } else if t < 0.50 {
-        smooth(t, 0.42, 0.50, -d * 1.4, 0.0)
-    } else if t < 0.90 {
-        let u = t - 0.50;
-        d * 1.5 * (-7.0 * u).exp() * (u * 24.0).sin()
-    } else {
-        0.0
+    match Pattern::for_batch(batch) {
+        Pattern::Top | Pattern::SplitCenter => 0.0,
+        Pattern::LeftToRight | Pattern::RightToLeft => {
+            let d = if batch % 2 == 0 { 1.0 } else { -1.0 };
+            let lag_end = ENTRY_LR - 0.08;
+            if t < lag_end {
+                -d * 1.4
+            } else if t < ENTRY_LR {
+                smooth(t, lag_end, ENTRY_LR, -d * 1.4, 0.0)
+            } else if t < ENTRY_LR + 0.40 {
+                let u = t - ENTRY_LR;
+                d * 1.5 * (-7.0 * u).exp() * (u * 24.0).sin()
+            } else {
+                0.0
+            }
+        }
     }
 }
 
@@ -82,15 +174,53 @@ pub fn idle_sway(anim_time: f64) -> f64 {
 }
 
 pub fn positions(batch: usize, t: f64, width: f64, gap: f64, rail_y: f64) -> [(f64, f64); 4] {
-    let d = if batch % 2 == 0 { 1.0 } else { -1.0 };
     let cx = (width as usize / 2) as f64;
+    if Pattern::for_batch(batch) == Pattern::SplitCenter {
+        let norm = [1.5 * gap, 0.5 * gap, -0.5 * gap, -1.5 * gap];
+        let sq = norm.map(|v| v * P03_SQ_RATIO);
+        let out_off = cx + 8.0;
+        let entry = [out_off + gap, out_off, -out_off, -(out_off + gap)];
+        let exit_pos = [
+            out_off + gap + 4.0,
+            out_off + 4.0,
+            -(out_off + 4.0),
+            -(out_off + gap + 4.0),
+        ];
+        let dip = release_dip_for(batch, t);
+        let mut out = [(0.0, 0.0); 4];
+        for j in 0..4 {
+            let dx = if t < P03_ENTRY_OVER {
+                smooth(t, 0.0, P03_ENTRY_OVER, entry[j], 0.48 * norm[j])
+            } else if t < P03_ENTRY_END {
+                smooth(t, P03_ENTRY_OVER, P03_ENTRY_END, 0.48 * norm[j], norm[j])
+            } else if t < P03_HOLD_END {
+                norm[j]
+            } else if t < P03_SQUEEZE_END {
+                ease_out_quad(t, P03_HOLD_END, P03_SQUEEZE_END, norm[j], sq[j])
+            } else if t < P03_EXIT_START {
+                sq[j]
+            } else {
+                ease_in_quad(
+                    t,
+                    P03_EXIT_START,
+                    P03_EXIT_START + P03_EXIT_DUR,
+                    sq[j],
+                    exit_pos[j],
+                )
+            };
+            out[j] = (cx + dx, rail_y + dip);
+        }
+        return out;
+    }
+
+    let d = if batch % 2 == 0 { 1.0 } else { -1.0 };
     let off = (cx + 8.0) / gap;
-    let top = batch == 2;
+    let top = Pattern::for_batch(batch) == Pattern::Top;
     let p = progress(t, if top { 0.0 } else { -off }, if top { 3.0 } else { 3.0 + off });
     let mut y = if top {
-        let mut ty = smooth(t, 0.0, 0.55, -14.0, rail_y);
-        if t >= 2.36 {
-            ty = smooth(t, 2.36, 3.05, rail_y, -14.0);
+        let mut ty = ease_out_quad(t, 0.0, ENTRY_TOP, -14.0, rail_y);
+        if t >= EXIT_START {
+            ty = ease_in_quad(t, EXIT_START, EXIT_END, rail_y, -14.0);
         }
         ty
     } else {
@@ -104,29 +234,69 @@ pub fn positions(batch: usize, t: f64, width: f64, gap: f64, rail_y: f64) -> [(f
     out
 }
 
-/// Live-mode hook positions for a batch where `next_j` (0..=4) candies have been released.
-/// Smoothly holds the active hook directly above center (`cx`).
-pub fn live_positions(batch: usize, batch_p: f64, entry_u: f64, exit_u: f64, dip: f64, width: f64, gap: f64, rail_y: f64) -> [(f64, f64); 4] {
-    let d = if batch % 2 == 0 { 1.0 } else { -1.0 };
+/// Live-mode hook positions for a batch where `batch_p` tracks active index.
+#[allow(clippy::too_many_arguments)]
+pub fn live_positions(
+    batch: usize,
+    batch_p: f64,
+    entry_u: f64,
+    exit_u: f64,
+    dip: f64,
+    width: f64,
+    gap: f64,
+    rail_y: f64,
+) -> [(f64, f64); 4] {
     let cx = (width as usize / 2) as f64;
+    if Pattern::for_batch(batch) == Pattern::SplitCenter {
+        let norm = [1.5 * gap, 0.5 * gap, -0.5 * gap, -1.5 * gap];
+        let sq = norm.map(|v| v * P03_SQ_RATIO);
+        let out_off = cx + 8.0;
+        let entry = [out_off + gap, out_off, -out_off, -(out_off + gap)];
+        let exit_pos = [
+            out_off + gap + 4.0,
+            out_off + 4.0,
+            -(out_off + 4.0),
+            -(out_off + gap + 4.0),
+        ];
+        let mut out = [(0.0, 0.0); 4];
+        for j in 0..4 {
+            let dx = if exit_u > 0.0 {
+                ease_in_quad(exit_u, 0.0, 1.0, sq[j], exit_pos[j])
+            } else if entry_u < 0.36 {
+                smooth(entry_u, 0.0, 0.36, entry[j], 0.48 * norm[j])
+            } else if entry_u < 0.44 {
+                smooth(entry_u, 0.36, 0.44, 0.48 * norm[j], norm[j])
+            } else if entry_u < 0.72 {
+                norm[j]
+            } else if entry_u < 1.0 {
+                ease_out_quad(entry_u, 0.72, 1.0, norm[j], sq[j])
+            } else {
+                sq[j]
+            };
+            out[j] = (cx + dx, rail_y + dip);
+        }
+        return out;
+    }
+
+    let d = if batch % 2 == 0 { 1.0 } else { -1.0 };
     let off = (cx + 8.0) / gap;
-    let top = batch == 2;
+    let top = Pattern::for_batch(batch) == Pattern::Top;
 
     let p = if top {
         batch_p
     } else if exit_u > 0.0 {
-        smooth(exit_u, 0.0, 1.0, 3.0, 3.0 + off)
+        ease_in_quad(exit_u, 0.0, 1.0, 3.0, 3.0 + off)
     } else if entry_u < 1.0 {
-        smooth(entry_u, 0.0, 1.0, -off, 0.0)
+        ease_out_quad(entry_u, 0.0, 1.0, -off, 0.0)
     } else {
         batch_p
     };
 
     let mut y = if top {
         if exit_u > 0.0 {
-            smooth(exit_u, 0.0, 1.0, rail_y, -14.0)
+            ease_in_quad(exit_u, 0.0, 1.0, rail_y, -14.0)
         } else {
-            smooth(entry_u, 0.0, 1.0, -14.0, rail_y)
+            ease_out_quad(entry_u, 0.0, 1.0, -14.0, rail_y)
         }
     } else {
         rail_y
@@ -149,9 +319,34 @@ mod tests {
         for &r in &RELEASE {
             assert!(release_dip(r) > 0.5);
         }
-        let pos = positions(2, 0.25, 89.0, 14.0, RAIL_Y);
+        for &r in &P03_RELEASE {
+            assert!(release_dip_for(3, r) > 0.5);
+        }
+        let pos = positions(2, 0.08, 89.0, 14.0, RAIL_Y);
         assert!(pos[0].1 < 0.0);
-        let pos_arr = positions(2, 0.6, 89.0, 14.0, RAIL_Y);
+        let pos_arr = positions(2, 0.4, 89.0, 14.0, RAIL_Y);
         assert!((pos_arr[0].1 - RAIL_Y).abs() < 1e-6);
+    }
+
+    #[test]
+    fn split_center_phases_and_release_dx() {
+        let gap = 14.0;
+        let cx = 44.0;
+        let p_enter = positions(3, 0.0, 89.0, gap, RAIL_Y);
+        assert!(p_enter[0].0 > cx && p_enter[1].0 > cx);
+        assert!(p_enter[2].0 < cx && p_enter[3].0 < cx);
+
+        let p_hold = positions(3, 0.65, 89.0, gap, RAIL_Y);
+        assert!((p_hold[0].0 - (cx + 1.5 * gap)).abs() < 1e-6);
+        assert!((p_hold[3].0 - (cx - 1.5 * gap)).abs() < 1e-6);
+
+        let p_sq = positions(3, P03_DROP0, 89.0, gap, RAIL_Y);
+        assert!((p_sq[0].0 - (cx + release_dx(3, 0) * gap)).abs() < 1e-6);
+        assert!((p_sq[3].0 - (cx + release_dx(3, 3) * gap)).abs() < 1e-6);
+
+        assert!(release_dx(3, 0) > release_dx(3, 1));
+        assert!(release_dx(3, 1) > release_dx(3, 2));
+        assert!(release_dx(3, 2) > release_dx(3, 3));
+        assert_eq!(release_dx(0, 0), 0.0);
     }
 }
