@@ -723,15 +723,15 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
     const GLINT_ANSI: u8 = 15;
     const BOX_EDGE_ANSI: u8 = 7;
     const BOX_HI_ANSI: u8 = 15;
-    const LIQ_TOP_ANSI: u8 = 9;
-    const LIQ_UP_ANSI: u8 = 9;
-    const LIQ_LOW_ANSI: u8 = 1;
+    const LIQ_TOP_ANSI: u8 = 11;
+    const LIQ_UP_ANSI: u8 = 3;
+    const LIQ_LOW_ANSI: u8 = 3;
     const GIFT_TOP_ANSI: u8 = 15;
-    const GIFT_MID_ANSI: u8 = 11;
-    const GIFT_BOT_ANSI: u8 = 3;
+    const GIFT_BOT_ANSI: u8 = 11;
     const RIBBON_ANSI: u8 = 1;
     const BOW_MAIN_ANSI: u8 = 9;
     const BOW_SHADOW_ANSI: u8 = 1;
+    const BOW_KNOT_HI_ANSI: u8 = 11;
 
     let put = |g: &mut [Pixel], x: i32, y: i32, c: u8, clip_y: Option<i32>| {
         if x >= 0 && x < width as i32 && y >= 0 && y < BASE_HEIGHT as i32 {
@@ -855,10 +855,8 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
                 for x in x_start..=x_end {
                     let lx = x as f64 - mid_f;
                     if sd_rounded_box(lx, ly, GIFT_HALF_W, GIFT_HALF_H, GIFT_RADIUS) <= 0.0 {
-                        let mut c = if ly < -2.5 {
+                        let mut c = if ly < 0.0 {
                             GIFT_TOP_ANSI
-                        } else if ly <= 2.5 {
-                            GIFT_MID_ANSI
                         } else {
                             GIFT_BOT_ANSI
                         };
@@ -888,11 +886,15 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
                                 };
                             }
                             let knot = sd_rounded_box(ax, ly + 0.1, 1.55, 1.85, 0.72);
-                            if knot < 0.53 {
+                            if knot < 0.85 {
                                 c = BOW_SHADOW_ANSI;
                             }
                             if knot < 0.0 {
-                                c = BOW_MAIN_ANSI;
+                                c = if lx <= 0.2 && ly <= 0.0 && knot < -0.35 {
+                                    BOW_KNOT_HI_ANSI
+                                } else {
+                                    BOW_MAIN_ANSI
+                                };
                             }
                         }
                         let tx = if open > 0.01 {
