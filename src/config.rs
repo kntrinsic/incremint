@@ -37,6 +37,27 @@ impl Theme {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum SizeMode {
+    Auto,
+    Full,
+    Mini,
+}
+
+impl SizeMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(SizeMode::Auto),
+            "full" => Ok(SizeMode::Full),
+            "mini" => Ok(SizeMode::Mini),
+            _ => Err(format!(
+                "invalid --size value: {s} (expected auto|full|mini)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ViewMode {
     Eshop,
     Raw,
@@ -46,6 +67,7 @@ pub enum ViewMode {
 pub struct AppConfig {
     pub ui_mode: UiMode,
     pub theme: Theme,
+    pub size_mode: SizeMode,
     pub initial_view: ViewMode,
     pub click_to_open: bool,
     pub auto_open_seconds: f64,
@@ -61,6 +83,7 @@ impl Default for AppConfig {
         Self {
             ui_mode: UiMode::Auto,
             theme: Theme::TrueColor,
+            size_mode: SizeMode::Auto,
             initial_view: ViewMode::Eshop,
             click_to_open: true,
             auto_open_seconds: 0.0,
@@ -83,6 +106,7 @@ struct FileConfig {
 struct UiFileConfig {
     mode: Option<UiMode>,
     theme: Option<Theme>,
+    size: Option<SizeMode>,
     initial_view: Option<ViewMode>,
     click_to_open: Option<bool>,
     auto_open_seconds: Option<f64>,
@@ -157,6 +181,9 @@ fn apply_file_config(cfg: &mut AppConfig, fc: FileConfig) {
         if let Some(v) = ui.theme {
             cfg.theme = v;
         }
+        if let Some(v) = ui.size {
+            cfg.size_mode = v;
+        }
         if let Some(v) = ui.initial_view {
             cfg.initial_view = v;
         }
@@ -192,6 +219,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
     let mut explicit_config: Option<PathBuf> = None;
     let mut ui_mode: Option<UiMode> = None;
     let mut theme: Option<Theme> = None;
+    let mut size_mode: Option<SizeMode> = None;
     let mut initial_view: Option<ViewMode> = None;
     let mut click_to_open: Option<bool> = None;
     let mut auto_open_seconds: Option<f64> = None;
@@ -228,6 +256,11 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
                 i += 1;
                 let v = args.get(i).ok_or("--theme requires truecolor|ansi256|ansi16")?;
                 theme = Some(Theme::parse(v)?);
+            }
+            "--size" => {
+                i += 1;
+                let v = args.get(i).ok_or("--size requires auto|full|mini")?;
+                size_mode = Some(SizeMode::parse(v)?);
             }
             "--view" => {
                 i += 1;
@@ -318,6 +351,11 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
                             let v = args.get(i).ok_or("--theme requires truecolor|ansi256|ansi16")?;
                             theme = Some(Theme::parse(v)?);
                         }
+                        "--size" => {
+                            i += 1;
+                            let v = args.get(i).ok_or("--size requires auto|full|mini")?;
+                            size_mode = Some(SizeMode::parse(v)?);
+                        }
                         "--ui" => {
                             i += 1;
                             let v = args.get(i).ok_or("--ui requires auto|line|off")?;
@@ -372,6 +410,9 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
     if let Some(v) = theme {
         cfg.theme = v;
     }
+    if let Some(v) = size_mode {
+        cfg.size_mode = v;
+    }
     if let Some(v) = initial_view {
         cfg.initial_view = v;
     }
@@ -411,6 +452,7 @@ OPTIONS:
   --ui <auto|line|off>    Display mode (default: auto)
   --theme <truecolor|ansi256|ansi16>
                           Color palette (default: truecolor; aliases: original, terminal)
+  --size <auto|full|mini> Display size (default: auto; mini for height < 25)
   --view <eshop|raw>      Initial view (toggle with Tab or v)
   --click-to-open         Wait for click/Enter/Space on wrapped gift (default)
   --no-wait-click         Do not wait for click after wrapping
@@ -458,7 +500,8 @@ mod tests {
         let p = parse_cli(&s(&["pipe", "--total", "1234"])).unwrap();
         assert!(matches!(p.command, CommandKind::Pipe { total: Some(1234) }));
 
-        let d = parse_cli(&s(&["demo", "--duration", "5.5", "--loop"])).unwrap();
+        let d = parse_cli(&s(&["demo", "--size", "mini", "--duration", "5.5", "--loop"])).unwrap();
+        assert_eq!(d.config.size_mode, SizeMode::Mini);
         match d.command {
             CommandKind::Demo {
                 loop_mode,
@@ -477,6 +520,7 @@ mod tests {
             r#"
 [ui]
 theme = "terminal"
+size = "mini"
 click_to_open = false
 auto_open_seconds = 2.5
 
@@ -490,6 +534,7 @@ sfx_dir = "sfx"
         let mut cfg = AppConfig::default();
         apply_file_config(&mut cfg, fc);
         assert_eq!(cfg.theme, Theme::Ansi16);
+        assert_eq!(cfg.size_mode, SizeMode::Mini);
         assert!(!cfg.click_to_open);
         assert!((cfg.auto_open_seconds - 2.5).abs() < 1e-9);
         assert!(cfg.sfx_enabled);

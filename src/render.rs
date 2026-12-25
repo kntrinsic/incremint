@@ -1,4 +1,4 @@
-use crate::config::Theme;
+use crate::config::{SizeMode, Theme};
 use crate::motion::{FALL, HANG_OFFSET, PERIOD, RAIL_Y, RELEASE, candy_sway, positions, release_height};
 use crate::state::{FallingCandy, Scene};
 use crossterm::style::Color;
@@ -1121,7 +1121,22 @@ fn write_row_ansi(buf: &mut String, top_row: &[Pixel], bot_row: &[Pixel], theme:
     buf.push_str("\x1b[0m");
 }
 
-pub fn render_to_ansi(scene: &Scene, term_cols: u16, term_rows: u16, theme: Theme) -> RenderedFrame {
+pub fn render_to_ansi(
+    scene: &Scene,
+    term_cols: u16,
+    term_rows: u16,
+    theme: Theme,
+    size_mode: SizeMode,
+) -> RenderedFrame {
+    let use_mini = match size_mode {
+        SizeMode::Mini => true,
+        SizeMode::Full => false,
+        SizeMode::Auto => term_rows < 25,
+    };
+    if use_mini {
+        return render_mini_to_ansi(scene, term_cols, theme);
+    }
+
     let usable_w = (term_cols as usize).saturating_sub(1).min(89);
     let width = if usable_w % 2 == 0 {
         usable_w.saturating_sub(1)
@@ -1175,6 +1190,417 @@ pub fn render_to_ansi(scene: &Scene, term_cols: u16, term_rows: u16, theme: Them
     RenderedFrame {
         lines,
         gift_rect: Some((col_min, col_max, row_min, row_max)),
+    }
+}
+
+struct MiniPalette {
+    rail: ColorKey,
+    pulley: ColorKey,
+    pulley_hi: ColorKey,
+    candies: [ColorKey; 5],
+    box_edge: ColorKey,
+    box_hi: ColorKey,
+    liquid: ColorKey,
+    gift_bot: ColorKey,
+    ribbon: ColorKey,
+    ribbon_hi: ColorKey,
+    confetti: [ColorKey; 5],
+}
+
+fn mini_palette(theme: Theme) -> MiniPalette {
+    match theme {
+        Theme::Ansi16 => MiniPalette {
+            rail: ColorKey::Ansi16(3),
+            pulley: ColorKey::Ansi16(3),
+            pulley_hi: ColorKey::Ansi16(11),
+            candies: [
+                ColorKey::Ansi16(9),
+                ColorKey::Ansi16(10),
+                ColorKey::Ansi16(14),
+                ColorKey::Ansi16(11),
+                ColorKey::Ansi16(13),
+            ],
+            box_edge: ColorKey::Ansi16(7),
+            box_hi: ColorKey::Ansi16(15),
+            liquid: ColorKey::Ansi16(3),
+            gift_bot: ColorKey::Ansi16(11),
+            ribbon: ColorKey::Ansi16(1),
+            ribbon_hi: ColorKey::Ansi16(9),
+            confetti: [
+                ColorKey::Ansi16(9),
+                ColorKey::Ansi16(10),
+                ColorKey::Ansi16(14),
+                ColorKey::Ansi16(11),
+                ColorKey::Ansi16(13),
+            ],
+        },
+        Theme::Ansi256 => MiniPalette {
+            rail: ColorKey::Ansi256(214),
+            pulley: ColorKey::Ansi256(208),
+            pulley_hi: ColorKey::Ansi256(220),
+            candies: [
+                ColorKey::Ansi256(203),
+                ColorKey::Ansi256(118),
+                ColorKey::Ansi256(39),
+                ColorKey::Ansi256(220),
+                ColorKey::Ansi256(205),
+            ],
+            box_edge: ColorKey::Ansi256(252),
+            box_hi: ColorKey::Ansi256(231),
+            liquid: ColorKey::Ansi256(215),
+            gift_bot: ColorKey::Ansi256(221),
+            ribbon: ColorKey::Ansi256(160),
+            ribbon_hi: ColorKey::Ansi256(203),
+            confetti: [
+                ColorKey::Ansi256(203),
+                ColorKey::Ansi256(154),
+                ColorKey::Ansi256(39),
+                ColorKey::Ansi256(220),
+                ColorKey::Ansi256(211),
+            ],
+        },
+        Theme::TrueColor => MiniPalette {
+            rail: ColorKey::Rgb(253, 167, 0),
+            pulley: ColorKey::Rgb(253, 152, 24),
+            pulley_hi: ColorKey::Rgb(255, 220, 115),
+            candies: [
+                ColorKey::Rgb(255, 92, 33),
+                ColorKey::Rgb(166, 245, 27),
+                ColorKey::Rgb(31, 196, 255),
+                ColorKey::Rgb(255, 187, 28),
+                ColorKey::Rgb(255, 93, 151),
+            ],
+            box_edge: ColorKey::Rgb(205, 208, 212),
+            box_hi: ColorKey::Rgb(255, 254, 248),
+            liquid: ColorKey::Rgb(251, 155, 67),
+            gift_bot: ColorKey::Rgb(255, 202, 48),
+            ribbon: ColorKey::Rgb(200, 48, 28),
+            ribbon_hi: ColorKey::Rgb(255, 108, 59),
+            confetti: [
+                ColorKey::Rgb(255, 76, 78),
+                ColorKey::Rgb(166, 236, 7),
+                ColorKey::Rgb(43, 143, 255),
+                ColorKey::Rgb(255, 199, 5),
+                ColorKey::Rgb(255, 141, 169),
+            ],
+        },
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MiniCell {
+    ch: char,
+    fg: Option<ColorKey>,
+    bg: Option<ColorKey>,
+}
+
+impl Default for MiniCell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            fg: None,
+            bg: None,
+        }
+    }
+}
+
+fn mini_confetti_burst(
+    grid: &mut [MiniCell],
+    width: usize,
+    height: usize,
+    mid: i32,
+    box_half_w: i32,
+    center_y: i32,
+    clock: f64,
+    pal: &MiniPalette,
+) {
+    let put = |g: &mut [MiniCell], x: i32, y: i32, ch: char, fg: ColorKey| {
+        if x >= 0 && x < width as i32 && y >= 0 && y < height as i32 {
+            g[y as usize * width + x as usize] = MiniCell {
+                ch,
+                fg: Some(fg),
+                bg: None,
+            };
+        }
+    };
+    let box_left = mid - box_half_w;
+    let box_right = mid + box_half_w;
+    if (0.0..0.16).contains(&clock) {
+        if clock < 0.12 {
+            put(grid, box_left - 1, center_y, '╲', pal.confetti[3]);
+            put(grid, box_right + 1, center_y, '╱', pal.confetti[3]);
+        }
+        if (0.04..0.18).contains(&clock) {
+            put(grid, box_left - 2, center_y - 1, '*', pal.confetti[0]);
+            put(grid, box_right + 2, center_y - 1, '*', pal.confetti[2]);
+        }
+    }
+    for i in 0..18 {
+        let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+        let delay = rnd(i as f64 + 53.0) * 0.14;
+        let ct = clock - delay;
+        if ct <= 0.0 || ct > 1.8 {
+            continue;
+        }
+        let r1 = rnd(i as f64 + 1.0);
+        let r2 = rnd(i as f64 + 4.0);
+        let vx = side * (3.0 + r1 * 6.0);
+        let vy = -(2.0 + r2 * 2.2);
+        let fx = (mid as f64 + side * box_half_w as f64 + vx * ct).round() as i32;
+        let fy = (center_y as f64 + vy * ct + 0.5 * 5.2 * ct * ct).round() as i32;
+        if fx >= box_left && fx <= box_right && fy >= center_y && fy < height as i32 {
+            continue;
+        }
+        let ch = if ct < 0.14 {
+            '*'
+        } else if ct < 0.70 {
+            if i % 2 == 0 { '▪' } else { '▫' }
+        } else {
+            '·'
+        };
+        put(grid, fx, fy, ch, pal.confetti[i % 5]);
+    }
+}
+
+fn render_mini_to_ansi(scene: &Scene, term_cols: u16, theme: Theme) -> RenderedFrame {
+    const SHAPES: [char; 8] = ['■', '◆', '▲', '●', '★', '▼', '◎', '◈'];
+    const FILL_BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    const HEIGHT: usize = 5;
+    const INNER_W: usize = 3;
+
+    let usable_w = (term_cols as usize).saturating_sub(1).clamp(21, 79);
+    let width = if usable_w % 2 == 0 {
+        usable_w.saturating_sub(1)
+    } else {
+        usable_w
+    }
+    .max(21);
+
+    let mid = width / 2;
+    let mid_i = mid as i32;
+    let pal = mini_palette(theme);
+    let mut grid = vec![MiniCell::default(); width * HEIGHT];
+
+    let put = |g: &mut [MiniCell], x: i32, y: i32, ch: char, fg: Option<ColorKey>, bg: Option<ColorKey>| {
+        if x >= 0 && x < width as i32 && y >= 0 && y < HEIGHT as i32 {
+            g[y as usize * width + x as usize] = MiniCell { ch, fg, bg };
+        }
+    };
+
+    // Row 0..1: Rail, pulleys, hanging candies (map full-width hook coords to mini width)
+    if scene.show_rail {
+        for x in 0..width {
+            put(&mut grid, x as i32, 0, '─', Some(pal.rail), None);
+        }
+        let sway_dx = (scene.sway_x * 0.5).round() as i32;
+        let full_w = (term_cols as usize).saturating_sub(1).clamp(35, 89) as f64;
+        let scale_x = if full_w > 1.0 {
+            (width as f64) / full_w
+        } else {
+            1.0
+        };
+        let full_mid = full_w / 2.0;
+        let is_top = scene.batch == 2;
+        for j in 0..4 {
+            let (hx, hy) = scene.hooks[j];
+            let mx = (mid as f64 + (hx - full_mid) * scale_x).round() as i32;
+            if mx < 0 || mx >= width as i32 {
+                continue;
+            }
+            let glyph = SHAPES[(scene.batch * 4 + j) % SHAPES.len()];
+            let fg = pal.candies[(scene.batch * 2 + j) % 5];
+            if is_top {
+                if hy < -7.5 {
+                    continue;
+                }
+                if hy < -2.5 {
+                    if scene.hanging[j] {
+                        put(&mut grid, mx, 0, glyph, Some(fg), None);
+                    }
+                } else if hy < 2.0 {
+                    put(&mut grid, mx, 0, '•', Some(pal.pulley), None);
+                    if scene.hanging[j] {
+                        put(&mut grid, mx, 1, glyph, Some(fg), None);
+                    }
+                } else {
+                    let pulley_fg = if hy - RAIL_Y > 0.3 {
+                        pal.pulley_hi
+                    } else {
+                        pal.pulley
+                    };
+                    put(&mut grid, mx, 0, '●', Some(pulley_fg), None);
+                    if scene.hanging[j] {
+                        put(&mut grid, mx, 1, glyph, Some(fg), None);
+                    }
+                }
+            } else {
+                if hy < 0.0 {
+                    continue;
+                }
+                let pulley_fg = if hy - RAIL_Y > 0.3 {
+                    pal.pulley_hi
+                } else {
+                    pal.pulley
+                };
+                put(&mut grid, mx, 0, '●', Some(pulley_fg), None);
+                if scene.hanging[j] {
+                    put(&mut grid, mx + sway_dx, 1, glyph, Some(fg), None);
+                }
+            }
+        }
+    }
+
+    // Rows 2..4: Closed 5x3 rounded box (inner width 3)
+    let box_half_w = (INNER_W / 2 + 1) as i32; // 2
+    let left = mid_i - box_half_w;
+    let right = mid_i + box_half_w;
+    let open = scene.open_progress.clamp(0.0, 1.0);
+
+    if open < 0.90 {
+        let split_dx = (open * 3.0).round() as i32;
+        if open < 0.05 {
+            put(&mut grid, left, 2, '╭', Some(pal.box_hi), None);
+            put(&mut grid, right, 2, '╮', Some(pal.box_edge), None);
+            for x in (left + 1)..right {
+                let fg = if x < mid_i { pal.box_hi } else { pal.box_edge };
+                put(&mut grid, x, 2, '─', Some(fg), None);
+            }
+            put(&mut grid, left, 3, '│', Some(pal.box_hi), None);
+            put(&mut grid, right, 3, '│', Some(pal.box_edge), None);
+            put(&mut grid, left, 4, '╰', Some(pal.box_edge), None);
+            put(&mut grid, right, 4, '╯', Some(pal.box_edge), None);
+            for x in (left + 1)..right {
+                put(&mut grid, x, 4, '─', Some(pal.box_edge), None);
+            }
+        } else {
+            // Split left/right halves outward while opening
+            put(&mut grid, left - split_dx, 2, '╭', Some(pal.box_hi), None);
+            put(&mut grid, right + split_dx, 2, '╮', Some(pal.box_edge), None);
+            put(&mut grid, left - split_dx, 3, '│', Some(pal.box_hi), None);
+            put(&mut grid, right + split_dx, 3, '│', Some(pal.box_edge), None);
+            put(&mut grid, left - split_dx, 4, '╰', Some(pal.box_edge), None);
+            put(&mut grid, right + split_dx, 4, '╯', Some(pal.box_edge), None);
+        }
+
+        if scene.wrap_elapsed.is_none() {
+            let fill_frac = (scene.fill_level / 20.0).clamp(0.0, 1.0);
+            let idx = (fill_frac * 8.0).round() as usize;
+            if idx > 0 {
+                let ch = FILL_BLOCKS[idx.min(8)];
+                for x in (left + 1)..right {
+                    put(&mut grid, x, 3, ch, Some(pal.liquid), None);
+                }
+            }
+        } else {
+            // Wrapped gift box: BYel background with connected red ribbon ─⋈─
+            for x in (left + 1)..right {
+                let dx = x - mid_i;
+                let tx = if open > 0.05 {
+                    let side = if dx < 0 { -1 } else if dx > 0 { 1 } else { 0 };
+                    x + side * split_dx
+                } else {
+                    x
+                };
+                if open > 0.45 && dx == 0 {
+                    continue;
+                }
+                if dx == 0 {
+                    put(&mut grid, tx, 3, '⋈', Some(pal.ribbon_hi), Some(pal.gift_bot));
+                } else {
+                    put(&mut grid, tx, 3, '─', Some(pal.ribbon), Some(pal.gift_bot));
+                }
+            }
+        }
+    }
+
+    // Falling candies (rows 1 -> 2 -> 3)
+    for f in &scene.falling {
+        if !f.landed {
+            let age = (f.elapsed / FALL).clamp(0.0, 1.0);
+            let fy = if age < 0.45 {
+                1
+            } else if age < 0.8 {
+                2
+            } else {
+                3
+            };
+            if fy < 3 || scene.fill_level < 10.0 {
+                let glyph = SHAPES[(f.batch * 4 + f.j) % SHAPES.len()];
+                let fg = pal.candies[f.palette % 5];
+                put(&mut grid, mid_i, fy, glyph, Some(fg), None);
+            }
+        }
+    }
+
+    // Cracker / confetti bursts on wrap completion and click-open
+    if let Some(finish) = scene.wrap_elapsed {
+        if (1.0..3.8).contains(&finish) {
+            mini_confetti_burst(
+                &mut grid,
+                width,
+                HEIGHT,
+                mid_i,
+                box_half_w,
+                2,
+                finish - 1.0,
+                &pal,
+            );
+        }
+    }
+    if open > 0.0 && open < 0.98 {
+        mini_confetti_burst(
+            &mut grid,
+            width,
+            HEIGHT,
+            mid_i,
+            box_half_w,
+            2,
+            open * 1.4,
+            &pal,
+        );
+    }
+
+    // Format rows with ANSI color deduplication
+    let mut lines = Vec::with_capacity(HEIGHT);
+    for ry in 0..HEIGHT {
+        let mut s = String::with_capacity(width * 4);
+        let mut last_fg: Option<ColorKey> = None;
+        let mut last_bg: Option<ColorKey> = None;
+        for cell in &grid[ry * width..(ry + 1) * width] {
+            if cell.ch == ' ' && cell.bg.is_none() {
+                if last_bg.is_some() {
+                    s.push_str("\x1b[49m");
+                    last_bg = None;
+                }
+                s.push(' ');
+                continue;
+            }
+            if cell.fg != last_fg {
+                if let Some(c) = cell.fg {
+                    push_fg(&mut s, c);
+                }
+                last_fg = cell.fg;
+            }
+            if cell.bg != last_bg {
+                match cell.bg {
+                    Some(c) => push_bg(&mut s, c),
+                    None => s.push_str("\x1b[49m"),
+                }
+                last_bg = cell.bg;
+            }
+            s.push(cell.ch);
+        }
+        s.push_str("\x1b[0m");
+        lines.push(s);
+    }
+
+    let pad_left = term_cols.saturating_sub(width as u16) / 2;
+    let col_min = pad_left + (left.max(0) as u16);
+    let col_max = pad_left + (right.max(0) as u16).min(term_cols.saturating_sub(1));
+
+    RenderedFrame {
+        lines,
+        gift_rect: Some((col_min, col_max, 2, 4)),
     }
 }
 
@@ -1253,17 +1679,17 @@ mod tests {
     #[test]
     fn renders_all_three_themes_and_dynamic_sizes() {
         let s = demo_scene(1.1, 89);
-        let f_orig = render_to_ansi(&s, 90, 25, Theme::TrueColor);
+        let f_orig = render_to_ansi(&s, 90, 25, Theme::TrueColor, SizeMode::Full);
         assert_eq!(f_orig.lines.len(), 24);
         assert!(f_orig.lines.iter().any(|l| l.contains('─')));
         assert!(f_orig.lines.iter().any(|l| l.contains("38;2;")));
 
-        let f_256 = render_to_ansi(&s, 90, 25, Theme::Ansi256);
+        let f_256 = render_to_ansi(&s, 90, 25, Theme::Ansi256, SizeMode::Full);
         assert_eq!(f_256.lines.len(), 24);
         assert!(f_256.lines.iter().any(|l| l.contains("38;5;")));
         assert!(f_256.lines.iter().all(|l| !l.contains("38;2;") && !l.contains("48;2;")));
 
-        let f_16 = render_to_ansi(&s, 90, 25, Theme::Ansi16);
+        let f_16 = render_to_ansi(&s, 90, 25, Theme::Ansi16, SizeMode::Full);
         assert_eq!(f_16.lines.len(), 24);
         assert!(f_16
             .lines
@@ -1271,8 +1697,30 @@ mod tests {
             .all(|l| !l.contains("38;2;") && !l.contains("48;2;") && !l.contains("38;5;") && !l.contains("48;5;")));
         assert!(f_16.lines.iter().all(|l| !l.contains("\x1b[30m") && !l.contains("\x1b[40m")));
 
-        let f_compact = render_to_ansi(&s, 60, 16, Theme::TrueColor);
-        assert_eq!(f_compact.lines.len(), 15);
+        let f_auto_full = render_to_ansi(&s, 90, 25, Theme::TrueColor, SizeMode::Auto);
+        assert_eq!(f_auto_full.lines.len(), 24);
+
+        let f_auto_mini = render_to_ansi(&s, 60, 16, Theme::TrueColor, SizeMode::Auto);
+        assert_eq!(f_auto_mini.lines.len(), 5);
+
+        let f_mini_16 = render_to_ansi(&s, 60, 25, Theme::Ansi16, SizeMode::Mini);
+        assert_eq!(f_mini_16.lines.len(), 5);
+        assert!(f_mini_16
+            .lines
+            .iter()
+            .all(|l| !l.contains("38;2;") && !l.contains("48;2;") && !l.contains("38;5;") && !l.contains("48;5;")));
+
+        let f_mini_256 = render_to_ansi(&s, 60, 25, Theme::Ansi256, SizeMode::Mini);
+        assert_eq!(f_mini_256.lines.len(), 5);
+        assert!(f_mini_256.lines.iter().any(|l| l.contains("38;5;")));
+
+        let f_wrap = render_to_ansi(&demo_scene(17.1, 60), 60, 10, Theme::Ansi16, SizeMode::Mini);
+        assert_eq!(f_wrap.lines.len(), 5);
+        assert!(f_wrap.lines.iter().any(|l| l.contains('⋈')));
+
+        let f_top = render_to_ansi(&demo_scene(PERIOD * 2.0 + 0.37, 60), 60, 10, Theme::Ansi16, SizeMode::Mini);
+        assert_eq!(f_top.lines.len(), 5);
+        assert!(f_top.lines.iter().any(|l| l.contains('•')));
     }
 
     #[test]
@@ -1289,7 +1737,7 @@ mod tests {
     #[test]
     fn ansi_rle_deduplicates_rail_colors() {
         let s = demo_scene(0.2, 89);
-        let f = render_to_ansi(&s, 90, 25, Theme::TrueColor);
+        let f = render_to_ansi(&s, 90, 25, Theme::TrueColor, SizeMode::Full);
         let rail_row = f.lines.iter().find(|l| l.contains('─')).unwrap();
         let esc_count = rail_row.matches("\x1b[38;2;").count();
         assert!(esc_count < 25, "expected deduplicated ANSI, got {esc_count}");
@@ -1297,11 +1745,11 @@ mod tests {
 
     #[test]
     fn frame_render_is_fast() {
-        let _ = render_to_ansi(&demo_scene(1.0, 89), 90, 25, Theme::TrueColor);
+        let _ = render_to_ansi(&demo_scene(1.0, 89), 90, 25, Theme::TrueColor, SizeMode::Full);
         let t0 = Instant::now();
         for i in 0..60 {
             let s = demo_scene(i as f64 * 0.3, 89);
-            let _ = render_to_ansi(&s, 90, 25, Theme::TrueColor);
+            let _ = render_to_ansi(&s, 90, 25, Theme::TrueColor, SizeMode::Full);
         }
         let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 60.0;
         let limit = if cfg!(debug_assertions) { 20.0 } else { 2.0 };

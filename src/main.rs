@@ -148,14 +148,14 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
         }
 
         let (cols, rows) = term_size();
-        let width = (cols as usize).saturating_sub(1).min(89).max(35);
+        let width = (cols as usize).saturating_sub(1).clamp(21, 89);
         let scene = demo_scene(phase_t, width);
 
-        if cols >= 36 && rows >= 12 {
-            let frame = render_to_ansi(&scene, cols, rows, cfg.theme);
+        if cols >= 20 && rows >= 6 {
+            let frame = render_to_ansi(&scene, cols, rows, cfg.theme, cfg.size_mode);
             let status = format!(
-                "Demo {:4.1}s / {:4.1}s  (theme: {:?}, Ctrl+C to quit)",
-                phase_t, duration, cfg.theme
+                "Demo {:4.1}s / {:4.1}s  (theme: {:?}, size: {:?}, Ctrl+C to quit)",
+                phase_t, duration, cfg.theme, cfg.size_mode
             );
             let _ = writer.draw_eshop(&frame.lines, &status, cols, rows);
         } else {
@@ -242,7 +242,7 @@ fn run_pipe_mode(cfg: &AppConfig, total: Option<u64>) -> i32 {
 
             let (cols, rows) = term_size();
             let status = state.summary_line(cols as usize);
-            if guard.is_some() && cols >= 36 && rows >= 12 {
+            if guard.is_some() && cols >= 20 && rows >= 6 {
                 last_gift_rect =
                     render_view(&mut writer, &state, &raw_log, view, cfg, &status, cols, rows);
             } else {
@@ -413,7 +413,7 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
 
         let (cols, rows) = term_size();
         let status = state.summary_line(cols as usize);
-        if guard.is_some() && cols >= 36 && rows >= 12 {
+        if guard.is_some() && cols >= 20 && rows >= 6 {
             last_gift_rect =
                 render_view(&mut writer, &state, &raw_log, view, cfg, &status, cols, rows);
         } else {
@@ -509,7 +509,7 @@ fn finish_animation_loop(
         }
         let (cols, rows) = term_size();
         let status = state.summary_line(cols as usize);
-        if cols >= 36 && rows >= 12 {
+        if cols >= 20 && rows >= 6 {
             *last_gift_rect =
                 render_view(writer, state, raw_log, *view, cfg, &status, cols, rows);
         } else {
@@ -560,10 +560,10 @@ fn render_view(
 ) -> Option<(u16, u16, u16, u16)> {
     match view {
         ViewMode::Eshop => {
-            let width = (cols as usize).saturating_sub(1).min(89).max(35);
+            let width = (cols as usize).saturating_sub(1).clamp(21, 89);
             let gap = gap_for_width(width);
             let scene = state.to_scene(width, gap);
-            let frame = render_to_ansi(&scene, cols, rows, cfg.theme);
+            let frame = render_to_ansi(&scene, cols, rows, cfg.theme, cfg.size_mode);
             let _ = writer.draw_eshop(&frame.lines, status, cols, rows);
             frame.gift_rect
         }
