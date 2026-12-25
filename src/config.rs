@@ -58,6 +58,27 @@ impl SizeMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+impl Align {
+    fn parse_arg(args: &[String], i: &mut usize) -> Result<Self, String> {
+        *i += 1;
+        let value = args.get(*i).ok_or("--align requires left|center|right")?;
+        match value.to_ascii_lowercase().as_str() {
+            "left" => Ok(Self::Left),
+            "center" => Ok(Self::Center),
+            "right" => Ok(Self::Right),
+            _ => Err(format!("invalid --align value: {value} (expected left|center|right)")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ViewMode {
     Eshop,
     Raw,
@@ -69,6 +90,7 @@ pub struct AppConfig {
     pub theme: Theme,
     pub rainbow: bool,
     pub size_mode: SizeMode,
+    pub align: Align,
     pub initial_view: ViewMode,
     pub click_to_open: bool,
     pub auto_open_seconds: f64,
@@ -86,6 +108,7 @@ impl Default for AppConfig {
             theme: Theme::TrueColor,
             rainbow: false,
             size_mode: SizeMode::Auto,
+            align: Align::Left,
             initial_view: ViewMode::Eshop,
             click_to_open: true,
             auto_open_seconds: 0.0,
@@ -110,6 +133,7 @@ struct UiFileConfig {
     theme: Option<Theme>,
     rainbow: Option<bool>,
     size: Option<SizeMode>,
+    align: Option<Align>,
     initial_view: Option<ViewMode>,
     click_to_open: Option<bool>,
     auto_open_seconds: Option<f64>,
@@ -190,6 +214,9 @@ fn apply_file_config(cfg: &mut AppConfig, fc: FileConfig) {
         if let Some(v) = ui.size {
             cfg.size_mode = v;
         }
+        if let Some(v) = ui.align {
+            cfg.align = v;
+        }
         if let Some(v) = ui.initial_view {
             cfg.initial_view = v;
         }
@@ -227,6 +254,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
     let mut theme: Option<Theme> = None;
     let mut rainbow = None;
     let mut size_mode: Option<SizeMode> = None;
+    let mut align = None;
     let mut initial_view: Option<ViewMode> = None;
     let mut click_to_open: Option<bool> = None;
     let mut auto_open_seconds: Option<f64> = None;
@@ -240,6 +268,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
     while i < args.len() {
         let a = args[i].as_str();
         match a {
+            "--align" => align = Some(Align::parse_arg(args, &mut i)?),
             "--rainbow" | "--no-rainbow" => rainbow = Some(a == "--rainbow"),
             "-h" | "--help" => {
                 command = Some(CommandKind::Help);
@@ -315,6 +344,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
                 i += 1;
                 while i < args.len() {
                     match args[i].as_str() {
+                        "--align" => align = Some(Align::parse_arg(args, &mut i)?),
                         "--rainbow" | "--no-rainbow" => rainbow = Some(args[i] == "--rainbow"),
                         "--total" => {
                             i += 1;
@@ -344,6 +374,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
                 while i < args.len() {
                     match args[i].as_str() {
                         "--loop" => loop_mode = true,
+                        "--align" => align = Some(Align::parse_arg(args, &mut i)?),
                         "--rainbow" | "--no-rainbow" => rainbow = Some(args[i] == "--rainbow"),
                         "--duration" => {
                             i += 1;
@@ -426,6 +457,9 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
     if let Some(v) = size_mode {
         cfg.size_mode = v;
     }
+    if let Some(v) = align {
+        cfg.align = v;
+    }
     if let Some(v) = initial_view {
         cfg.initial_view = v;
     }
@@ -468,6 +502,8 @@ OPTIONS:
   --rainbow               Vary candy hues while keeping the original shading
   --no-rainbow            Use the original five colors (default)
   --size <auto|full|mini> Display size (default: auto; mini for height < 25)
+  --align <left|center|right>
+                          Horizontal alignment of the animation (default: left)
   --view <eshop|raw>      Initial view (toggle with Tab or v)
   --click-to-open         Wait for click/Enter/Space on wrapped gift (default)
   --no-wait-click         Do not wait for click after wrapping
@@ -539,6 +575,20 @@ mod tests {
     }
 
     #[test]
+    fn alignment_flags() {
+        assert_eq!(AppConfig::default().align, Align::Left);
+        for (args, expected) in [
+            (s(&["--align", "right", "--", "curl"]), Align::Right),
+            (s(&["demo", "--align", "center"]), Align::Center),
+            (s(&["pipe", "--align", "left"]), Align::Left),
+        ] {
+            assert_eq!(parse_cli(&args).unwrap().config.align, expected);
+        }
+        assert!(parse_cli(&s(&["demo", "--align"])).is_err());
+        assert!(parse_cli(&s(&["--align", "bad", "demo"])).is_err());
+    }
+
+    #[test]
     fn parse_toml_config() {
         let fc: FileConfig = toml::from_str(
             r#"
@@ -546,6 +596,7 @@ mod tests {
 theme = "terminal"
 rainbow = true
 size = "mini"
+align = "right"
 click_to_open = false
 auto_open_seconds = 2.5
 
@@ -561,6 +612,7 @@ sfx_dir = "sfx"
         assert_eq!(cfg.theme, Theme::Ansi16);
         assert!(cfg.rainbow);
         assert_eq!(cfg.size_mode, SizeMode::Mini);
+        assert_eq!(cfg.align, Align::Right);
         assert!(!cfg.click_to_open);
         assert!((cfg.auto_open_seconds - 2.5).abs() < 1e-9);
         assert!(cfg.sfx_enabled);

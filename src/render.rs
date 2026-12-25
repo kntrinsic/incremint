@@ -1,4 +1,4 @@
-use crate::config::{SizeMode, Theme};
+use crate::config::{Align, AppConfig, SizeMode, Theme};
 use crate::motion::{
     FALL, HANG_OFFSET, P03_SQ_RATIO, PERIOD, Pattern, PatternPlan, RAIL_Y, candy_sway, release_dx,
     release_height_for, release_times,
@@ -266,10 +266,28 @@ impl Candy {
 pub struct RenderStyle {
     theme: Theme,
     size_mode: SizeMode,
+    align: Align,
     candies: [Candy; TOTAL_STEPS],
 }
 
 impl RenderStyle {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            align: cfg.align,
+            ..Self::new(cfg.theme, cfg.size_mode, cfg.rainbow)
+        }
+    }
+
+    fn left_padding(&self, cols: u16, width: usize) -> u16 {
+        let space = cols.saturating_sub(width as u16);
+        match self.align {
+            Align::Left => 0,
+            Align::Center => space / 2,
+            // Reserve the last column to avoid automatic line wrapping.
+            Align::Right => space.saturating_sub(1),
+        }
+    }
+
     pub fn new(theme: Theme, size_mode: SizeMode, rainbow: bool) -> Self {
         let seed = rainbow.then(|| RandomState::new().hash_one(()));
         Self::from_seed(theme, size_mode, seed)
@@ -287,7 +305,7 @@ impl RenderStyle {
             };
             Candy { shape: (batch + j) % 5, ramp, bright, sprite: OnceLock::new() }
         });
-        Self { theme, size_mode, candies }
+        Self { theme, size_mode, align: Align::Left, candies }
     }
 
     fn candy(&self, batch: usize, j: usize) -> &Candy {
@@ -1234,6 +1252,8 @@ pub fn render_to_ansi(
     };
 
     let actual_art_rows = target_even / 2;
+    let pad_left = style.left_padding(term_cols, width);
+    let padding = " ".repeat(pad_left as usize);
     let mut lines = Vec::with_capacity(actual_art_rows);
     for ry in 0..actual_art_rows {
         let sy_t = if target_even == BASE_HEIGHT {
@@ -1250,7 +1270,8 @@ pub fn render_to_ansi(
                 .floor()
                 .min((BASE_HEIGHT - 1) as f64) as usize
         };
-        let mut s = String::with_capacity(width * 4);
+        let mut s = String::with_capacity(padding.len() + width * 4);
+        s.push_str(&padding);
         write_row_ansi(
             &mut s,
             &grid[sy_t * width..(sy_t + 1) * width],
@@ -1260,7 +1281,6 @@ pub fn render_to_ansi(
         lines.push(s);
     }
 
-    let pad_left = term_cols.saturating_sub(width as u16) / 2;
     let mid = (width / 2) as u16;
     let col_min = pad_left + mid.saturating_sub(BOX_HALF_W as u16);
     let col_max = pad_left + (mid + BOX_HALF_W as u16).min(term_cols.saturating_sub(1));
@@ -1453,7 +1473,7 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, style: &RenderStyle) -> Re
     // Leave the last terminal column free, even at the 20-column minimum.
     let usable_w = (term_cols as usize).saturating_sub(1).clamp(19, 39);
     let width = usable_w - usize::from(usable_w % 2 == 0);
-    let pad_left = term_cols.saturating_sub(width as u16) / 2;
+    let pad_left = style.left_padding(term_cols, width);
 
     let mid = width / 2;
     let mid_i = mid as i32;
@@ -1808,7 +1828,8 @@ mod tests {
 
     #[test]
     fn mini_centers_hooks_and_click_target_on_resize() {
-        let style = RenderStyle::new(Theme::Ansi16, SizeMode::Mini, true);
+        let mut style = RenderStyle::new(Theme::Ansi16, SizeMode::Mini, true);
+        style.align = Align::Center;
         let scene = demo_scene(0.85, &PATTERNS);
         let visible = |line: &str| {
             let mut escape = false;
@@ -1835,6 +1856,30 @@ mod tests {
             assert_eq!(box_top[mid as usize - 2], '╭');
             assert_eq!(box_top[mid as usize + 2], '╮');
             assert_eq!(frame.gift_rect, Some((mid - 2, mid + 2, 2, 4)));
+        }
+    }
+
+    #[test]
+    fn alignment_moves_art_and_click_target_together() {
+        let scene = demo_scene(0.8, &PATTERNS);
+        for (size_mode, width) in [(SizeMode::Mini, 39), (SizeMode::Full, 89)] {
+            let mut cfg = AppConfig { size_mode, ..AppConfig::default() };
+            let left = render_to_ansi(&scene, 120, 25, &RenderStyle::from_config(&cfg));
+            let (x0, x1, y0, y1) = left.gift_rect.unwrap();
+            assert_eq!(x0 + x1, width - 1);
+            for (align, shift) in [(Align::Center, (120 - width) / 2), (Align::Right, 119 - width)] {
+                cfg.align = align;
+                let style = RenderStyle::from_config(&cfg);
+                let frame = render_to_ansi(&scene, 120, 25, &style);
+                let pad = " ".repeat(shift as usize);
+                for (actual, original) in frame.lines.iter().zip(&left.lines) {
+                    assert_eq!(actual.strip_prefix(&pad), Some(original.as_str()));
+                }
+                assert_eq!(frame.gift_rect, Some((x0 + shift, x1 + shift, y0, y1)));
+                let narrow = render_to_ansi(&scene, width + 1, 25, &style);
+                assert_eq!(narrow.lines, left.lines);
+                assert_eq!(narrow.gift_rect, left.gift_rect);
+            }
         }
     }
 

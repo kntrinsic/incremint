@@ -14,6 +14,7 @@ IncreMint は、ダウンロードの進捗を 3DS eShop 風のアニメーシ�
 incremint demo --duration 16
 incremint demo --theme terminal --loop
 incremint demo --rainbow --loop
+incremint demo --size mini --align center
 
 # コマンドのラップ
 incremint -- curl -fL -o file.bin https://example.org/file.bin
@@ -22,6 +23,12 @@ incremint -- wget https://example.org/file.bin
 # パイプフィルタ
 curl -fsSL https://example.org/file.bin | incremint pipe --total 1048576 > file.bin
 ```
+
+## 演出の横位置
+
+`--align left`（既定）で左寄せ、`--align center` で中央寄せ、`--align right` で右寄せにできます。設定ファイルでは `[ui]` に `align = "center"` などと指定します。CLI の指定が優先されます。
+
+対象は mini（最大39列）とフル（最大89列）の演出です。右寄せでは折り返しを防ぐため端末の最終列を空けます。ステータス行と元のコマンド出力の位置は変わりません。
 
 ## クレーンの登場パターン
 

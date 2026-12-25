@@ -14,6 +14,8 @@ theme = "truecolor"
 rainbow = false
 # auto | full | mini (auto は縦幅25行未満で mini に切替)
 size = "auto"
+# 演出の横位置（left | center | right）
+align = "left"
 # 初期表示ビュー: eshop | raw (実行中に Tab / v で切替可能)
 initial_view = "eshop"
 # 完了後、プレゼントをクリック（または Enter/Space）するまで待って開封アニメーションを再生する

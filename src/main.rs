@@ -75,7 +75,7 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
     };
 
     let mut writer = FrameWriter::new();
-    let mut style = RenderStyle::new(cfg.theme, cfg.size_mode, cfg.rainbow);
+    let mut style = RenderStyle::from_config(cfg);
     let mut picker = PatternPicker::default();
     let mut patterns = picker.next_plan();
     let mut cycle = 0;
@@ -107,7 +107,7 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
             wrap_fired = false;
             complete_fired = false;
             if cfg.rainbow {
-                style = RenderStyle::new(cfg.theme, cfg.size_mode, true);
+                style = RenderStyle::from_config(cfg);
             }
         }
         let fill_dur = PERIOD * patterns.len() as f64;
@@ -221,7 +221,7 @@ fn run_pipe_mode(cfg: &AppConfig, total: Option<u64>) -> i32 {
             None
         };
         let mut writer = FrameWriter::new();
-        let style = RenderStyle::new(cfg.theme, cfg.size_mode, cfg.rainbow);
+        let style = RenderStyle::from_config(cfg);
         let mut state = LiveState::new(
             cfg.click_to_open,
             cfg.auto_open_seconds,
@@ -386,7 +386,7 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
         None
     };
     let mut writer = FrameWriter::new();
-    let style = RenderStyle::new(cfg.theme, cfg.size_mode, cfg.rainbow);
+    let style = RenderStyle::from_config(cfg);
 
     let mut state = LiveState::new(
         cfg.click_to_open,
