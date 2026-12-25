@@ -1,9 +1,9 @@
 use crate::config::{SizeMode, Theme};
 use crate::motion::{
-    FALL, HANG_OFFSET, P03_SQ_RATIO, PERIOD, Pattern, PatternPlan, RAIL_Y, candy_sway, positions, release_dx,
+    FALL, HANG_OFFSET, P03_SQ_RATIO, PERIOD, Pattern, PatternPlan, RAIL_Y, candy_sway, release_dx,
     release_height_for, release_times,
 };
-use crate::state::{FallingCandy, Scene, TOTAL_STEPS};
+use crate::state::{FallingCandy, HookMotion, Scene, TOTAL_STEPS};
 use std::hash::{BuildHasher, RandomState};
 use crossterm::style::Color;
 use std::collections::HashMap;
@@ -579,7 +579,7 @@ fn blit(grid: &mut [Pixel], width: usize, cx: f64, cy: f64, sprite: &[SpritePx],
     }
 }
 
-pub fn gap_for_width(width: usize) -> f64 {
+fn gap_for_width(width: usize) -> f64 {
     let mid = (width / 2) as i32;
     ((mid - 4) / 3).clamp(10, 14) as f64
 }
@@ -594,8 +594,8 @@ fn render_pixels_flat(scene: &Scene, width: usize, style: &RenderStyle) -> Vec<P
             grid[rail_off + x] = Pixel::Rail;
         }
         let crane = crane_sprite();
-        for j in 0..4 {
-            let (hx, hy) = scene.hooks[j];
+        let hooks = scene.hooks(width, gap_for_width(width));
+        for (j, (hx, hy)) in hooks.into_iter().enumerate() {
             blit(&mut grid, width, hx, hy, crane, None);
             if scene.hanging[j] {
                 blit(
@@ -845,8 +845,8 @@ fn render_pixels_terminal(scene: &Scene, width: usize, style: &RenderStyle) -> V
         for x in 0..width {
             grid[rail_off + x] = Pixel::Rail;
         }
-        for j in 0..4 {
-            let (hx, hy) = scene.hooks[j];
+        let hooks = scene.hooks(width, gap_for_width(width));
+        for (j, (hx, hy)) in hooks.into_iter().enumerate() {
             let ix = hx.round() as i32;
             let iy = hy.round() as i32;
             put(&mut grid, ix, iy + 2, 8, None);
@@ -1448,14 +1448,12 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, style: &RenderStyle) -> Re
     const FILL_BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     const HEIGHT: usize = 5;
     const INNER_W: usize = 3;
+    const MINI_GAP: f64 = 3.0;
 
-    let usable_w = (term_cols as usize).saturating_sub(1).clamp(21, 79);
-    let width = if usable_w % 2 == 0 {
-        usable_w.saturating_sub(1)
-    } else {
-        usable_w
-    }
-    .max(21);
+    // Leave the last terminal column free, even at the 20-column minimum.
+    let usable_w = (term_cols as usize).saturating_sub(1).clamp(19, 39);
+    let width = usable_w - usize::from(usable_w % 2 == 0);
+    let pad_left = term_cols.saturating_sub(width as u16) / 2;
 
     let mid = width / 2;
     let mid_i = mid as i32;
@@ -1468,42 +1466,33 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, style: &RenderStyle) -> Re
         }
     };
 
-    // Row 0..1: Rail, pulleys, hanging candies (map full-width hook coords to mini width)
+    // Use mini spacing but travel the full length of this rail, including off-screen ends.
     if scene.show_rail {
         for x in 0..width {
             put(&mut grid, x as i32, 0, '─', Some(pal.rail), None);
         }
         let sway_dx = (scene.sway_x * 0.5).round() as i32;
-        let full_w = (term_cols as usize).saturating_sub(1).clamp(35, 89) as f64;
-        let full_gap = gap_for_width(full_w as usize);
-        let mini_gap = ((mid_i - 2) / 6).clamp(3, 4) as f64;
-        let scale_x = mini_gap / full_gap;
-        let full_mid = (full_w as usize / 2) as f64;
+        let hooks = scene.hooks(width, MINI_GAP);
         let pat = scene.pattern;
         let is_top = pat == Pattern::Top;
         let is_split = pat == Pattern::SplitCenter;
         // Draw in reverse order so j=1 sits in front at center (mid) during P03 squeeze,
         // immediately revealing j=2 right after j=1 drops.
         for j in (0..4).rev() {
-            let (hx, hy) = scene.hooks[j];
-            let d_full = hx - full_mid;
-            let mx = if is_split {
-                let sign = if j < 2 { 1.0 } else { -1.0 };
-                let abs_d = d_full.abs();
-                let m_norm = [1.5, 0.5, 0.5, 1.5][j] * mini_gap;
-                let m_sq = [1.0, 0.0, 0.0, 1.0][j];
-                let d_norm = [1.5, 0.5, 0.5, 1.5][j] * full_gap;
-                let d_sq = d_norm * P03_SQ_RATIO;
-                let mag = if abs_d <= d_norm {
-                    let u = ((abs_d - d_sq) / (d_norm - d_sq)).max(0.0);
-                    m_sq + (m_norm - m_sq) * u
-                } else {
-                    m_norm + (abs_d - d_norm) * scale_x
-                };
-                (mid as f64 + sign * mag).round() as i32
-            } else {
-                (mid as f64 + d_full * scale_x).round() as i32
-            };
+            let (hx, hy) = hooks[j];
+            let mut mx = hx.round() as i32;
+            if is_split {
+                // Compress only the center squeeze to the three mini drop columns.
+                let dx = hx - mid as f64;
+                let normal = [1.5, 0.5, 0.5, 1.5][j] * MINI_GAP;
+                if dx.abs() <= normal {
+                    let squeezed = normal * P03_SQ_RATIO;
+                    let target = [1.0, 0.0, 0.0, 1.0][j];
+                    let u = ((dx.abs() - squeezed) / (normal - squeezed)).max(0.0);
+                    let distance = target + (normal - target) * u;
+                    mx = (mid as f64 + dx.signum() * distance).round() as i32;
+                }
+            }
             if mx < 0 || mx >= width as i32 {
                 continue;
             }
@@ -1668,8 +1657,10 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, style: &RenderStyle) -> Re
 
     // Format rows with ANSI color deduplication
     let mut lines = Vec::with_capacity(HEIGHT);
+    let padding = " ".repeat(pad_left as usize);
     for ry in 0..HEIGHT {
-        let mut s = String::with_capacity(width * 4);
+        let mut s = String::with_capacity(padding.len() + width * 4);
+        s.push_str(&padding);
         let mut last_fg: Option<ColorKey> = None;
         let mut last_bg: Option<ColorKey> = None;
         for cell in &grid[ry * width..(ry + 1) * width] {
@@ -1700,7 +1691,6 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, style: &RenderStyle) -> Re
         lines.push(s);
     }
 
-    let pad_left = term_cols.saturating_sub(width as u16) / 2;
     let col_min = pad_left + (left.max(0) as u16);
     let col_max = pad_left + (right.max(0) as u16).min(term_cols.saturating_sub(1));
 
@@ -1710,14 +1700,12 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, style: &RenderStyle) -> Re
     }
 }
 
-pub fn demo_scene(seconds: f64, width: usize, patterns: &PatternPlan) -> Scene {
+pub fn demo_scene(seconds: f64, patterns: &PatternPlan) -> Scene {
     let fill_duration = PERIOD * patterns.len() as f64;
     let batch = ((seconds / PERIOD) as usize).min(patterns.len() - 1);
     let pattern = patterns[batch];
     let t = seconds - batch as f64 * PERIOD;
-    let gap = gap_for_width(width);
     let show_rail = seconds < fill_duration - 0.12;
-    let hooks = positions(pattern, t, width as f64, gap, RAIL_Y);
     let batch_rels = release_times(pattern);
     let mut hanging = [false; 4];
     for j in 0..4 {
@@ -1760,7 +1748,7 @@ pub fn demo_scene(seconds: f64, width: usize, patterns: &PatternPlan) -> Scene {
         show_rail,
         pattern,
         batch,
-        hooks,
+        motion: HookMotion::Demo { t },
         hanging,
         sway_x: candy_sway(pattern, t),
         falling,
@@ -1791,15 +1779,75 @@ mod tests {
     ];
 
     #[test]
+    fn mini_hooks_enter_and_leave_beyond_the_rail_ends() {
+        let style = RenderStyle::new(Theme::Ansi16, SizeMode::Auto, true);
+        for pattern in [Pattern::LeftToRight, Pattern::RightToLeft, Pattern::SplitCenter] {
+            let plan = [pattern; 5];
+            for cols in [20, 21, 36, 59, 80, 120] {
+                let frame = |scene: &Scene| render_to_ansi(scene, cols, 10, &style).lines;
+                let empty_rail = |scene: &Scene| {
+                    let lines = frame(scene);
+                    let rail = lines[0].matches('─').count();
+                    assert_eq!(rail, ((cols as usize - 2) | 1).min(39));
+                    assert!(!lines[0].contains('●'));
+                    assert!(!lines[1].contains(['■', '◆', '▲', '●']));
+                };
+                let mut entry = demo_scene(0.0, &plan);
+                let mut exit = demo_scene(PERIOD - 0.01, &plan);
+                empty_rail(&entry);
+                empty_rail(&exit);
+                entry.motion = HookMotion::Live { progress: 0.0, entry: 0.0, exit: 0.0, dip: 0.0 };
+                exit.motion = HookMotion::Live { progress: 3.0, entry: 1.0, exit: 2.0, dip: 0.0 };
+                empty_rail(&entry);
+                empty_rail(&exit);
+                let settled = frame(&demo_scene(0.65, &plan));
+                assert_eq!(settled[0].matches('●').count(), 4);
+            }
+        }
+    }
+
+    #[test]
+    fn mini_centers_hooks_and_click_target_on_resize() {
+        let style = RenderStyle::new(Theme::Ansi16, SizeMode::Mini, true);
+        let scene = demo_scene(0.85, &PATTERNS);
+        let visible = |line: &str| {
+            let mut escape = false;
+            line.chars().filter(|&c| {
+                if escape {
+                    escape = c != 'm';
+                    false
+                } else {
+                    escape = c == '\x1b';
+                    !escape
+                }
+            }).collect::<Vec<_>>()
+        };
+        for cols in [20, 21, 39, 40, 41, 80, 121] {
+            let frame = render_to_ansi(&scene, cols, 25, &style);
+            let mid = (cols - 1) / 2;
+            let rail = visible(&frame.lines[0]);
+            let box_top = visible(&frame.lines[2]);
+            assert!(rail.len() < cols as usize);
+            let hooks: Vec<_> = rail.iter().enumerate()
+                .filter_map(|(i, &c)| (c == '●').then_some(i as u16))
+                .collect();
+            assert_eq!(hooks, [mid - 9, mid - 6, mid - 3, mid]);
+            assert_eq!(box_top[mid as usize - 2], '╭');
+            assert_eq!(box_top[mid as usize + 2], '╮');
+            assert_eq!(frame.gift_rect, Some((mid - 2, mid + 2, 2, 4)));
+        }
+    }
+
+    #[test]
     fn demo_uses_selected_release_times_for_each_batch() {
         use Pattern::*;
         let patterns = [SplitCenter, LeftToRight, Top, Top, RightToLeft];
-        let early = demo_scene(1.05, 89, &patterns);
+        let early = demo_scene(1.05, &patterns);
         assert!(early.falling.is_empty());
         assert!(early.hanging[0]);
-        let split = demo_scene(1.25, 89, &patterns);
+        let split = demo_scene(1.25, &patterns);
         assert_eq!(split.falling[0].start_dx, 0.48);
-        let next = demo_scene(PERIOD + 1.05, 89, &patterns);
+        let next = demo_scene(PERIOD + 1.05, &patterns);
         assert_eq!(next.fill_level, 4.0);
         assert_eq!(next.falling[0].start_dx, 0.0);
         assert_eq!(next.pattern, LeftToRight);
@@ -1841,7 +1889,7 @@ mod tests {
             let release = PERIOD * batch as f64 + release_times(PATTERNS[batch])[0];
             let (dark, bright) = style.candy(batch, 0).ansi_pair();
             for t in [release - 0.03, release + 0.03] {
-                let scene = demo_scene(t, 89, &PATTERNS);
+                let scene = demo_scene(t, &PATTERNS);
                 let mini = render_to_ansi(&scene, 90, 10, &style);
                 let full = render_to_ansi(&scene, 90, 25, &style);
                 let bright_code = format!("\x1b[{}m", 90 + bright - 8);
@@ -1855,7 +1903,7 @@ mod tests {
 
     #[test]
     fn renders_all_three_themes_and_dynamic_sizes() {
-        let s = demo_scene(1.1, 89, &PATTERNS);
+        let s = demo_scene(1.1, &PATTERNS);
         let f_orig = render_to_ansi(&s, 90, 25, &RenderStyle::new(Theme::TrueColor, SizeMode::Full, false));
         assert_eq!(f_orig.lines.len(), 24);
         assert!(f_orig.lines.iter().any(|l| l.contains('─')));
@@ -1891,15 +1939,15 @@ mod tests {
         assert_eq!(f_mini_256.lines.len(), 5);
         assert!(f_mini_256.lines.iter().any(|l| l.contains("38;5;")));
 
-        let f_wrap = render_to_ansi(&demo_scene(17.1, 60, &PATTERNS), 60, 10, &RenderStyle::new(Theme::Ansi16, SizeMode::Mini, false));
+        let f_wrap = render_to_ansi(&demo_scene(17.1, &PATTERNS), 60, 10, &RenderStyle::new(Theme::Ansi16, SizeMode::Mini, false));
         assert_eq!(f_wrap.lines.len(), 5);
         assert!(f_wrap.lines.iter().any(|l| l.contains('⋈')));
 
-        let f_top = render_to_ansi(&demo_scene(PERIOD * 2.0 + 0.13, 60, &PATTERNS), 60, 10, &RenderStyle::new(Theme::Ansi16, SizeMode::Mini, false));
+        let f_top = render_to_ansi(&demo_scene(PERIOD * 2.0 + 0.13, &PATTERNS), 60, 10, &RenderStyle::new(Theme::Ansi16, SizeMode::Mini, false));
         assert_eq!(f_top.lines.len(), 5);
         assert!(f_top.lines.iter().any(|l| l.contains('•')));
 
-        let p03_scene = demo_scene(PERIOD * 3.0 + 1.25, 89, &PATTERNS);
+        let p03_scene = demo_scene(PERIOD * 3.0 + 1.25, &PATTERNS);
         assert_eq!(p03_scene.batch, 3);
         assert!(!p03_scene.falling.is_empty());
         assert!((p03_scene.falling[0].start_dx - 0.48).abs() < 1e-6);
@@ -1920,7 +1968,7 @@ mod tests {
 
     #[test]
     fn ansi_rle_deduplicates_rail_colors() {
-        let s = demo_scene(0.2, 89, &PATTERNS);
+        let s = demo_scene(0.2, &PATTERNS);
         let f = render_to_ansi(&s, 90, 25, &RenderStyle::new(Theme::TrueColor, SizeMode::Full, false));
         let rail_row = f.lines.iter().find(|l| l.contains('─')).unwrap();
         let esc_count = rail_row.matches("\x1b[38;2;").count();
@@ -1930,10 +1978,10 @@ mod tests {
     #[test]
     fn frame_render_is_fast() {
         let style = RenderStyle::new(Theme::TrueColor, SizeMode::Full, false);
-        let _ = render_to_ansi(&demo_scene(1.0, 89, &PATTERNS), 90, 25, &style);
+        let _ = render_to_ansi(&demo_scene(1.0, &PATTERNS), 90, 25, &style);
         let t0 = Instant::now();
         for i in 0..60 {
-            let s = demo_scene(i as f64 * 0.3, 89, &PATTERNS);
+            let s = demo_scene(i as f64 * 0.3, &PATTERNS);
             let _ = render_to_ansi(&s, 90, 25, &style);
         }
         let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 60.0;

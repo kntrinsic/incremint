@@ -1,6 +1,6 @@
 use crate::motion::{
     BATCHES, EXIT_END, EXIT_START, FALL, HANG_OFFSET, P03_EXIT_DUR, Pattern, RAIL_Y, RELEASE,
-    PatternPicker, PatternPlan, idle_sway, live_positions, release_dip, release_dx,
+    PatternPicker, PatternPlan, idle_sway, live_positions, positions, release_dip, release_dx,
 };
 use crate::sfx::SfxEvent;
 use std::collections::VecDeque;
@@ -52,7 +52,7 @@ pub struct Scene {
     pub show_rail: bool,
     pub pattern: Pattern,
     pub batch: usize,
-    pub hooks: [(f64, f64); 4],
+    pub motion: HookMotion,
     pub hanging: [bool; 4],
     pub sway_x: f64,
     pub falling: Vec<FallingCandy>,
@@ -64,6 +64,24 @@ pub struct Scene {
     pub spinner_phase: f64,
     pub pulse_hint: bool,
     pub failed: bool,
+}
+
+// Keep motion independent of terminal size until the renderer chooses a layout.
+#[derive(Debug, Clone, Copy)]
+pub enum HookMotion {
+    Demo { t: f64 },
+    Live { progress: f64, entry: f64, exit: f64, dip: f64 },
+}
+
+impl Scene {
+    pub fn hooks(&self, width: usize, gap: f64) -> [(f64, f64); 4] {
+        match self.motion {
+            HookMotion::Demo { t } => positions(self.pattern, t, width as f64, gap, RAIL_Y),
+            HookMotion::Live { progress, entry, exit, dip } => {
+                live_positions(self.pattern, progress, entry, exit, dip, width as f64, gap, RAIL_Y)
+            }
+        }
+    }
 }
 
 pub struct LiveState {
@@ -499,7 +517,7 @@ impl LiveState {
         level.min(TOTAL_STEPS as f64)
     }
 
-    pub fn to_scene(&self, width: usize, gap: f64) -> Scene {
+    pub fn to_scene(&self) -> Scene {
         let dip = match self.dip_timer {
             Some(dt) => {
                 // Quick dip matching release_dip peak around RELEASE[1]
@@ -509,16 +527,6 @@ impl LiveState {
             None => 0.0,
         };
         let pattern = self.patterns[self.batch];
-        let hooks = live_positions(
-            pattern,
-            self.batch_p,
-            self.batch_entry_u,
-            self.exit_elapsed,
-            dip,
-            width as f64,
-            gap,
-            RAIL_Y,
-        );
         let mut hanging = [false; 4];
         for j in 0..4 {
             hanging[j] = j >= self.batch_consumed && (self.released + (j - self.batch_consumed)) < TOTAL_STEPS;
@@ -554,7 +562,12 @@ impl LiveState {
             show_rail,
             pattern,
             batch: self.batch,
-            hooks,
+            motion: HookMotion::Live {
+                progress: self.batch_p,
+                entry: self.batch_entry_u,
+                exit: self.exit_elapsed,
+                dip,
+            },
             hanging,
             sway_x,
             falling: self.falling.clone(),
@@ -637,13 +650,13 @@ mod tests {
         let mut entries = Vec::new();
         for _ in 0..300 {
             st.tick(1.0 / 30.0);
-            let scene = st.to_scene(89, 13.0);
+            let scene = st.to_scene();
             assert_eq!(scene.pattern, st.patterns[scene.batch]);
             for ev in st.drain_sfx() {
                 if matches!(ev, SfxEvent::SlideInRight | SfxEvent::SlideInLeft) {
                     entries.push(ev);
                     if scene.batch == 2 {
-                        assert!(scene.hooks[0].0 > 44.0);
+                        assert!(scene.hooks(89, 13.0)[0].0 > 44.0);
                     }
                 }
             }
@@ -696,7 +709,7 @@ mod tests {
             if st.released < TOTAL_STEPS {
                 continue;
             }
-            let x = st.to_scene(89, 13.0).hooks[3].0;
+            let x = st.to_scene().hooks(89, 13.0)[3].0;
             if st.phase == JobPhase::Wrapping {
                 assert!(saw_pullback && saw_slide);
                 assert!(x > 89.0);

@@ -9,7 +9,7 @@ mod terminal;
 use adapters::{RawLog, detect_adapter, pipe, prepare_args, read_stderr_loop};
 use config::{AppConfig, CommandKind, UiMode, ViewMode, parse_cli, usage_text};
 use motion::{EXIT_START, P03_EXIT_START, PERIOD, Pattern, PatternPicker, release_times};
-use render::{RenderStyle, demo_scene, gap_for_width, render_to_ansi};
+use render::{RenderStyle, demo_scene, render_to_ansi};
 use sfx::{SfxEvent, SfxPlayer};
 use state::{JobPhase, LiveState, ProgressInput};
 use std::env;
@@ -173,8 +173,7 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
         }
 
         let (cols, rows) = term_size();
-        let width = (cols as usize).saturating_sub(1).clamp(21, 89);
-        let scene = demo_scene(phase_t, width, &patterns);
+        let scene = demo_scene(phase_t, &patterns);
 
         if cols >= 20 && rows >= 6 {
             let frame = render_to_ansi(&scene, cols, rows, &style);
@@ -587,9 +586,7 @@ fn render_view(
 ) -> Option<(u16, u16, u16, u16)> {
     match view {
         ViewMode::Eshop => {
-            let width = (cols as usize).saturating_sub(1).clamp(21, 89);
-            let gap = gap_for_width(width);
-            let scene = state.to_scene(width, gap);
+            let scene = state.to_scene();
             let frame = render_to_ansi(&scene, cols, rows, style);
             let _ = writer.draw_eshop(&frame.lines, status, cols, rows);
             frame.gift_rect
