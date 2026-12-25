@@ -1,13 +1,15 @@
-use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::cursor::{Hide, Show};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseButton,
+    MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::style::ResetColor;
 use crossterm::terminal::{
-    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
-    enable_raw_mode, size,
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size,
 };
 use std::io::{self, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct TerminalGuard {
     active: bool,
@@ -53,81 +55,149 @@ pub fn term_size() -> (u16, u16) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserAction {
-    None,
     ToggleView,
     ClickAt(u16, u16),
     OpenKey,
     Cancel,
 }
 
-pub fn poll_action(timeout: Duration) -> UserAction {
-    if !event::poll(timeout).unwrap_or(false) {
-        return UserAction::None;
-    }
-    match event::read() {
-        Ok(Event::Key(k)) => {
-            if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
-                UserAction::Cancel
-            } else if k.code == KeyCode::Tab || k.code == KeyCode::Char('v') {
-                UserAction::ToggleView
-            } else if k.code == KeyCode::Enter || k.code == KeyCode::Char(' ') {
-                UserAction::OpenKey
-            } else {
-                UserAction::None
-            }
+/// Poll and drain all queued input events until `deadline` for steady frame pacing.
+pub fn poll_actions_until(deadline: Instant) -> Vec<UserAction> {
+    let mut actions = Vec::new();
+    loop {
+        let now = Instant::now();
+        let wait = if now >= deadline {
+            Duration::ZERO
+        } else {
+            deadline.duration_since(now)
+        };
+        if !event::poll(wait).unwrap_or(false) {
+            break;
         }
-        Ok(Event::Mouse(m)) => {
-            if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
-                UserAction::ClickAt(m.column, m.row)
-            } else {
-                UserAction::None
+        match event::read() {
+            Ok(Event::Key(k)) => {
+                if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                    actions.push(UserAction::Cancel);
+                    break;
+                } else if k.code == KeyCode::Tab || k.code == KeyCode::Char('v') {
+                    actions.push(UserAction::ToggleView);
+                } else if k.code == KeyCode::Enter || k.code == KeyCode::Char(' ') {
+                    actions.push(UserAction::OpenKey);
+                }
             }
+            Ok(Event::Mouse(m)) => {
+                if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    actions.push(UserAction::ClickAt(m.column, m.row));
+                }
+            }
+            _ => {}
         }
-        _ => UserAction::None,
+        if Instant::now() >= deadline {
+            break;
+        }
     }
+    actions
 }
 
-pub fn draw_eshop(lines: &[String], status: &str, cols: u16, rows: u16) -> io::Result<()> {
-    let mut out = io::BufWriter::new(io::stderr());
-    execute!(out, MoveTo(0, 0), Clear(ClearType::All))?;
-    let max_art = rows.saturating_sub(1) as usize;
-    let visible_lines = lines.iter().take(max_art);
-    let mut row_idx = 0u16;
-    for line in visible_lines {
-        execute!(out, MoveTo(0, row_idx))?;
-        out.write_all(line.as_bytes())?;
-        row_idx += 1;
-    }
-    let status_row = rows.saturating_sub(1);
-    execute!(out, MoveTo(0, status_row))?;
-    let clipped: String = status.chars().take(cols as usize).collect();
-    out.write_all(clipped.as_bytes())?;
-    out.write_all(b"\x1b[0m")?;
-    out.flush()
+/// Flicker-free synchronized frame writer using a single `write_all` + `flush`.
+pub struct FrameWriter {
+    buf: String,
+    last_cols: u16,
+    last_rows: u16,
 }
 
-pub fn draw_raw_view(raw_lines: &[String], status: &str, cols: u16, rows: u16) -> io::Result<()> {
-    let mut out = io::BufWriter::new(io::stderr());
-    execute!(out, MoveTo(0, 0), Clear(ClearType::All))?;
-    let max_lines = rows.saturating_sub(1) as usize;
-    let start = raw_lines.len().saturating_sub(max_lines);
-    for (idx, line) in raw_lines[start..].iter().enumerate() {
-        execute!(out, MoveTo(0, idx as u16))?;
-        let clipped: String = line.chars().take(cols as usize).collect();
-        out.write_all(clipped.as_bytes())?;
+impl FrameWriter {
+    pub fn new() -> Self {
+        Self {
+            buf: String::with_capacity(16 * 1024),
+            last_cols: 0,
+            last_rows: 0,
+        }
     }
-    let status_row = rows.saturating_sub(1);
-    execute!(out, MoveTo(0, status_row))?;
-    let footer = format!("[RAW OUTPUT]  {status}");
-    let clipped: String = footer.chars().take(cols as usize).collect();
-    out.write_all(clipped.as_bytes())?;
-    out.write_all(b"\x1b[0m")?;
-    out.flush()
+
+    pub fn draw_eshop(
+        &mut self,
+        lines: &[String],
+        status: &str,
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<()> {
+        self.buf.clear();
+        // Synchronized Output start (prevents tearing/flicker on Windows Terminal, Ghostty, etc.)
+        self.buf.push_str("\x1b[?2026h");
+        if cols != self.last_cols || rows != self.last_rows {
+            self.last_cols = cols;
+            self.last_rows = rows;
+            self.buf.push_str("\x1b[2J");
+        }
+        self.buf.push_str("\x1b[H");
+
+        let max_art = rows.saturating_sub(1) as usize;
+        for row_idx in 0..max_art {
+            if let Some(line) = lines.get(row_idx) {
+                self.buf.push_str(line);
+            }
+            self.buf.push_str("\x1b[0m\x1b[K\r\n");
+        }
+
+        let clipped_len = status.chars().count().min(cols.saturating_sub(1) as usize);
+        for ch in status.chars().take(clipped_len) {
+            self.buf.push(ch);
+        }
+        self.buf.push_str("\x1b[0m\x1b[K\x1b[?2026l");
+
+        let mut stderr = io::stderr().lock();
+        stderr.write_all(self.buf.as_bytes())?;
+        stderr.flush()
+    }
+
+    pub fn draw_raw_view(
+        &mut self,
+        raw_lines: &[String],
+        status: &str,
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<()> {
+        self.buf.clear();
+        self.buf.push_str("\x1b[?2026h");
+        if cols != self.last_cols || rows != self.last_rows {
+            self.last_cols = cols;
+            self.last_rows = rows;
+            self.buf.push_str("\x1b[2J");
+        }
+        self.buf.push_str("\x1b[H");
+
+        let max_lines = rows.saturating_sub(1) as usize;
+        let start = raw_lines.len().saturating_sub(max_lines);
+        let max_cols = cols.saturating_sub(1) as usize;
+        for row_idx in 0..max_lines {
+            if let Some(line) = raw_lines.get(start + row_idx) {
+                for ch in line.chars().take(max_cols) {
+                    self.buf.push(ch);
+                }
+            }
+            self.buf.push_str("\x1b[0m\x1b[K\r\n");
+        }
+
+        let footer = format!("[RAW OUTPUT]  {status}");
+        for ch in footer.chars().take(max_cols) {
+            self.buf.push(ch);
+        }
+        self.buf.push_str("\x1b[0m\x1b[K\x1b[?2026l");
+
+        let mut stderr = io::stderr().lock();
+        stderr.write_all(self.buf.as_bytes())?;
+        stderr.flush()
+    }
 }
 
 pub fn draw_compact_line(status: &str, cols: u16) -> io::Result<()> {
-    let mut out = io::BufWriter::new(io::stderr());
-    let clipped: String = status.chars().take(cols.saturating_sub(1) as usize).collect();
-    write!(out, "\r\x1b[2K{clipped}")?;
-    out.flush()
+    let mut stderr = io::stderr().lock();
+    let mut buf = String::with_capacity(cols as usize + 16);
+    buf.push_str("\r\x1b[2K");
+    for ch in status.chars().take(cols.saturating_sub(1) as usize) {
+        buf.push(ch);
+    }
+    stderr.write_all(buf.as_bytes())?;
+    stderr.flush()
 }

@@ -27,8 +27,13 @@ enabled = false
 volume = 0.8
 # 効果音 WAV ファイルを置くディレクトリ（未指定なら無音）
 # 期待するファイル名（いずれかが存在すれば再生）:
-#   drop     : SE_CANDY_DROP.wav / drop.wav
-#   slide    : SE_CRANE_SLIDE_TO_RIGHT_IN_LEFT.wav / slide.wav
-#   wrap     : SE_WRAPPING.wav / wrap.wav
-#   complete : SE_DOWNLOAD_COMPLETE.wav / complete.wav
+#   slide_in_right  : 0032 SE_CRANE_SLIDE_TO_RIGHT_IN_LEFT.wav / slide_in_right.wav / slide.wav
+#   chain_right     : 0033 SE_CRANE_SLIDE_TO_RIGHT_IN_CENTER.wav / chain_right.wav / chain.wav
+#   slide_out_right : 0034 SE_CRANE_SLIDE_TO_RIGHT_IN_RIGHT.wav / slide_out_right.wav / slide.wav
+#   slide_in_left   : 0035 SE_CRANE_SLIDE_TO_LEFT_IN_RIGHT.wav / slide_in_left.wav / slide.wav
+#   chain_left      : 0036 SE_CRANE_SLIDE_TO_LEFT_IN_CENTER.wav / chain_left.wav / chain.wav
+#   slide_out_left  : 0037 SE_CRANE_SLIDE_TO_LEFT_IN_LEFT.wav / slide_out_left.wav / slide.wav
+#   drop            : 0043 SE_CANDY_DROP.wav / drop.wav
+#   wrap            : 0044 SE_WRAPPING.wav / wrap.wav
+#   complete        : 0045 SE_DOWNLOAD_COMPLETE.wav / complete.wav
 # sfx_dir = "./sfx"

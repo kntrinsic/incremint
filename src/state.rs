@@ -87,6 +87,8 @@ pub struct LiveState {
     dip_timer: Option<f64>,
     release_cooldown: f64,
     slide_sfx_played: bool,
+    exit_sfx_played: bool,
+    chain_sfx_played: [bool; 4],
 
     falling: Vec<FallingCandy>,
     wrap_elapsed: f64,
@@ -131,6 +133,8 @@ impl LiveState {
             dip_timer: None,
             release_cooldown: 0.0,
             slide_sfx_played: false,
+            exit_sfx_played: false,
+            chain_sfx_played: [false; 4],
             falling: Vec::new(),
             wrap_elapsed: 0.0,
             waiting_elapsed: 0.0,
@@ -361,6 +365,15 @@ impl LiveState {
 
         // Advance batch entry / exit / release queue
         if self.batch_exit_u > 0.0 {
+            if !self.exit_sfx_played {
+                let ev = if self.batch % 2 == 0 {
+                    SfxEvent::SlideOutRight
+                } else {
+                    SfxEvent::SlideOutLeft
+                };
+                self.pending_sfx.push_back(ev);
+                self.exit_sfx_played = true;
+            }
             self.batch_exit_u += eff_dt / 0.55;
             if self.batch_exit_u >= 1.0 {
                 self.batch_exit_u = 0.0;
@@ -369,10 +382,17 @@ impl LiveState {
                 self.batch_p = 0.0;
                 self.batch = (self.batch + 1) % 5;
                 self.slide_sfx_played = false;
+                self.exit_sfx_played = false;
+                self.chain_sfx_played = [false; 4];
             }
         } else if self.batch_entry_u < 1.0 {
             if !self.slide_sfx_played {
-                self.pending_sfx.push_back(SfxEvent::Slide);
+                let ev = if self.batch % 2 == 0 {
+                    SfxEvent::SlideInRight
+                } else {
+                    SfxEvent::SlideInLeft
+                };
+                self.pending_sfx.push_back(ev);
                 self.slide_sfx_played = true;
             }
             self.batch_entry_u = (self.batch_entry_u + eff_dt / 0.50).min(1.0);
@@ -381,6 +401,18 @@ impl LiveState {
             let goal_p = (self.batch_consumed as f64).min(3.0);
             let diff = goal_p - self.batch_p;
             if diff.abs() > 0.01 {
+                if self.batch_consumed > 0
+                    && self.batch_consumed < 4
+                    && !self.chain_sfx_played[self.batch_consumed]
+                {
+                    let ev = if self.batch % 2 == 0 {
+                        SfxEvent::ChainRight
+                    } else {
+                        SfxEvent::ChainLeft
+                    };
+                    self.pending_sfx.push_back(ev);
+                    self.chain_sfx_played[self.batch_consumed] = true;
+                }
                 let step = eff_dt * 5.0;
                 if diff.abs() <= step {
                     self.batch_p = goal_p;

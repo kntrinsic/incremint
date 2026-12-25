@@ -4,6 +4,7 @@ use crate::state::{FallingCandy, Scene};
 use crossterm::style::Color;
 use std::collections::HashMap;
 use std::f64::consts::TAU;
+use std::fmt::Write as FmtWrite;
 use std::sync::{Mutex, OnceLock};
 
 pub const BASE_HEIGHT: usize = 48;
@@ -25,7 +26,7 @@ pub const CANDY_RADIUS: f64 = 4.75;
 pub const ALPHA_CUTOFF: f64 = 0.30;
 
 const BG_RGB: [f64; 3] = [18.0, 20.0, 24.0];
-const RAIL_RGB: [u8; 3] = [253, 167, 0];
+const RAIL_RGB: (u8, u8, u8) = (253, 167, 0);
 
 const COLORS: [([f64; 3], [f64; 3]); 5] = [
     ([202.0, 40.0, 3.0], [255.0, 92.0, 33.0]),
@@ -477,7 +478,8 @@ fn confetti_list() -> &'static [ConfettiSpec] {
     })
 }
 
-fn blit(rows: &mut [Vec<Pixel>], width: usize, cx: f64, cy: f64, sprite: &[SpritePx], clip_y: Option<i32>) {
+#[inline]
+fn blit(grid: &mut [Pixel], width: usize, cx: f64, cy: f64, sprite: &[SpritePx], clip_y: Option<i32>) {
     let ix = cx.round() as i32;
     let iy = cy.round() as i32;
     for sp in sprite {
@@ -496,8 +498,8 @@ fn blit(rows: &mut [Vec<Pixel>], width: usize, cx: f64, cy: f64, sprite: &[Sprit
         let x = ix + sp.dx;
         if x >= 0 && x < width as i32 {
             let sa = smoothstep(0.17, 0.74, sp.a);
-            let dst = rows[y as usize][x as usize];
-            rows[y as usize][x as usize] = blend_pixel(dst, sp.r, sp.g, sp.b, sa);
+            let idx = y as usize * width + x as usize;
+            grid[idx] = blend_pixel(grid[idx], sp.r, sp.g, sp.b, sa);
         }
     }
 }
@@ -507,21 +509,22 @@ pub fn gap_for_width(width: usize) -> f64 {
     ((mid - 4) / 3).clamp(10, 14) as f64
 }
 
-pub fn render_pixels(scene: &Scene, width: usize) -> Vec<Vec<Pixel>> {
-    let mut rows = vec![vec![Pixel::Empty; width]; BASE_HEIGHT];
+pub fn render_pixels_flat(scene: &Scene, width: usize) -> Vec<Pixel> {
+    let mut grid = vec![Pixel::Empty; width * BASE_HEIGHT];
     let mid = width / 2;
 
     if scene.show_rail {
+        let rail_off = RAIL_Y_INT * width;
         for x in 0..width {
-            rows[RAIL_Y_INT][x] = Pixel::Rail;
+            grid[rail_off + x] = Pixel::Rail;
         }
         let crane = crane_sprite();
         for j in 0..4 {
             let (hx, hy) = scene.hooks[j];
-            blit(&mut rows, width, hx, hy, crane, None);
+            blit(&mut grid, width, hx, hy, crane, None);
             if scene.hanging[j] {
                 blit(
-                    &mut rows,
+                    &mut grid,
                     width,
                     hx + scene.sway_x,
                     hy + HANG_OFFSET,
@@ -538,7 +541,6 @@ pub fn render_pixels(scene: &Scene, width: usize) -> Vec<Vec<Pixel>> {
     let mut guard = box_cache.lock().unwrap();
     let layers = guard.entry(width).or_insert_with(|| build_box_layers(width));
 
-    // Gentle vertical bounce when waiting for click
     let open = scene.open_progress.clamp(0.0, 1.0);
     let gift_fade = 1.0 - smoothstep(0.45, 0.98, open);
     let box_offset_y = if scene.waiting_click {
@@ -547,17 +549,18 @@ pub fn render_pixels(scene: &Scene, width: usize) -> Vec<Vec<Pixel>> {
         0.0
     };
 
-    // 2. Back glass (fades during opening animation)
+    // 2. Back glass
     for g in &layers.glass {
         if open < 0.01 {
-            rows[g.y][g.x] = Pixel::Rgb(g.empty.0, g.empty.1, g.empty.2);
+            grid[g.y * width + g.x] = Pixel::Rgb(g.empty.0, g.empty.1, g.empty.2);
         } else if gift_fade > 0.02 {
             let y_split = (g.y as f64 - BOX_CY).signum();
             let shift = (y_split * open * 4.0).round() as i32;
             let ty = g.y as i32 + shift;
             if ty >= 0 && ty < BASE_HEIGHT as i32 {
-                rows[ty as usize][g.x] = blend_pixel(
-                    rows[ty as usize][g.x],
+                let idx = ty as usize * width + g.x;
+                grid[idx] = blend_pixel(
+                    grid[idx],
                     g.empty.0 as f64,
                     g.empty.1 as f64,
                     g.empty.2 as f64,
@@ -567,14 +570,14 @@ pub fn render_pixels(scene: &Scene, width: usize) -> Vec<Vec<Pixel>> {
         }
     }
 
-    // Falling candies behind front glass, clipped at liquid surface
+    // Falling candies behind front glass
     let clip_y = surface_y.floor() as i32;
     for f in &scene.falling {
         if !f.landed {
             let age = (f.elapsed / FALL).clamp(0.0, 1.0);
             let y = f.start_y + (surface_y - f.start_y) * age * age;
             blit(
-                &mut rows,
+                &mut grid,
                 width,
                 mid as f64,
                 y,
@@ -584,7 +587,7 @@ pub fn render_pixels(scene: &Scene, width: usize) -> Vec<Vec<Pixel>> {
         }
     }
 
-    // 3. Liquid fill (hidden once fully opening)
+    // 3. Liquid fill
     if scene.fill_level > 0.0 && open < 0.05 {
         for inp in &layers.inner {
             let depth = inp.y as f64 + 0.5 - surface_y;
@@ -597,7 +600,8 @@ pub fn render_pixels(scene: &Scene, width: usize) -> Vec<Vec<Pixel>> {
             rgb = mix3(rgb, [255.0, 182.0, 87.0], 0.52 * side);
             rgb = mix3(rgb, [255.0, 214.0, 95.0], 1.0 - smoothstep(0.7, 1.55, depth));
             let a = inp.cov * clamp01(depth);
-            rows[inp.y][inp.x] = blend_pixel(rows[inp.y][inp.x], rgb[0], rgb[1], rgb[2], a);
+            let idx = inp.y * width + inp.x;
+            grid[idx] = blend_pixel(grid[idx], rgb[0], rgb[1], rgb[2], a);
         }
     }
 
@@ -639,8 +643,8 @@ pub fn render_pixels(scene: &Scene, width: usize) -> Vec<Vec<Pixel>> {
                 inp.y as i32
             };
             if tx >= 0 && tx < width as i32 && ty >= 0 && ty < BASE_HEIGHT as i32 {
-                rows[ty as usize][tx as usize] =
-                    blend_pixel(rows[ty as usize][tx as usize], rgb[0], rgb[1], rgb[2], a);
+                let idx = ty as usize * width + tx as usize;
+                grid[idx] = blend_pixel(grid[idx], rgb[0], rgb[1], rgb[2], a);
             }
         }
     }
@@ -652,26 +656,27 @@ pub fn render_pixels(scene: &Scene, width: usize) -> Vec<Vec<Pixel>> {
             if scene.pulse_hint {
                 refl = clamp01(refl + 0.14);
             }
-            rows[g.y][g.x] = glass_pixel(rows[g.y][g.x], refl);
+            let idx = g.y * width + g.x;
+            grid[idx] = glass_pixel(grid[idx], refl);
         }
     }
 
     drop(guard);
 
-    // 5. Confetti burst on wrap (and second bigger burst on click-open!)
+    // 5. Confetti burst on wrap and click-open
     if let Some(finish) = scene.wrap_elapsed {
         if (1.0..3.8).contains(&finish) {
-            draw_confetti(&mut rows, width, mid as f64, finish - 1.0, 1.0);
+            draw_confetti(&mut grid, width, mid as f64, finish - 1.0, 1.0);
         }
     }
     if open > 0.0 && open < 0.98 {
-        draw_confetti(&mut rows, width, mid as f64, open * 1.4, 1.25);
+        draw_confetti(&mut grid, width, mid as f64, open * 1.4, 1.25);
     }
 
-    rows
+    grid
 }
 
-fn draw_confetti(rows: &mut [Vec<Pixel>], width: usize, mid: f64, clock: f64, spread: f64) {
+fn draw_confetti(grid: &mut [Pixel], width: usize, mid: f64, clock: f64, spread: f64) {
     for c in confetti_list() {
         let ct = clock - c.delay * 0.6;
         if ct <= 0.0 || ct > 2.45 {
@@ -687,45 +692,44 @@ fn draw_confetti(rows: &mut [Vec<Pixel>], width: usize, mid: f64, clock: f64, sp
         let iy = fy.round() as i32;
         let spin = (ct * 9.5 + c.phase).cos();
         if iy >= 0 && iy < BASE_HEIGHT as i32 && ix >= 0 && ix < width as i32 {
-            let dst = rows[iy as usize][ix as usize];
-            rows[iy as usize][ix as usize] = blend_pixel(dst, c.color[0], c.color[1], c.color[2], fade);
+            let idx = iy as usize * width + ix as usize;
+            grid[idx] = blend_pixel(grid[idx], c.color[0], c.color[1], c.color[2], fade);
         }
         if spin.abs() > 0.45 {
             let ox = if spin > 0.0 { 1 } else { -1 };
             let nx = ix + ox;
             if iy >= 0 && iy < BASE_HEIGHT as i32 && nx >= 0 && nx < width as i32 {
-                let dst = rows[iy as usize][nx as usize];
-                rows[iy as usize][nx as usize] = blend_pixel(dst, c.color[0], c.color[1], c.color[2], fade * 0.85);
+                let idx = iy as usize * width + nx as usize;
+                grid[idx] = blend_pixel(grid[idx], c.color[0], c.color[1], c.color[2], fade * 0.85);
             }
         } else if (ct * 9.5 + c.phase).sin().abs() > 0.65 {
             let ny = iy + 1;
             if ny >= 0 && ny < BASE_HEIGHT as i32 && ix >= 0 && ix < width as i32 {
-                let dst = rows[ny as usize][ix as usize];
-                rows[ny as usize][ix as usize] = blend_pixel(dst, c.color[0], c.color[1], c.color[2], fade * 0.80);
+                let idx = ny as usize * width + ix as usize;
+                grid[idx] = blend_pixel(grid[idx], c.color[0], c.color[1], c.color[2], fade * 0.80);
             }
         }
     }
 }
 
 fn nearest_ansi16(r: u8, g: u8, b: u8) -> u8 {
-    // Map RGB to standard ANSI 16 color codes (0..15) so terminal themes apply naturally.
     let palette: [(u8, u8, u8); 16] = [
-        (0, 0, 0),       // 0 black
-        (170, 0, 0),     // 1 red
-        (0, 170, 0),     // 2 green
-        (170, 120, 0),   // 3 yellow/orange
-        (0, 85, 190),    // 4 blue
-        (170, 0, 170),   // 5 magenta
-        (0, 170, 170),   // 6 cyan
-        (190, 190, 190), // 7 grey
-        (95, 95, 95),    // 8 dark grey
-        (255, 85, 85),   // 9 bright red
-        (85, 255, 85),   // 10 bright green
-        (255, 220, 85),  // 11 bright yellow
-        (85, 170, 255),  // 12 bright blue
-        (255, 85, 170),  // 13 bright magenta
-        (85, 255, 255),  // 14 bright cyan
-        (255, 255, 255), // 15 white
+        (0, 0, 0),
+        (170, 0, 0),
+        (0, 170, 0),
+        (170, 120, 0),
+        (0, 85, 190),
+        (170, 0, 170),
+        (0, 170, 170),
+        (190, 190, 190),
+        (95, 95, 95),
+        (255, 85, 85),
+        (85, 255, 85),
+        (255, 220, 85),
+        (85, 170, 255),
+        (255, 85, 170),
+        (85, 255, 255),
+        (255, 255, 255),
     ];
     let mut best = 15_u8;
     let mut best_d = i32::MAX;
@@ -742,75 +746,101 @@ fn nearest_ansi16(r: u8, g: u8, b: u8) -> u8 {
     best
 }
 
-fn fg_code(p: Pixel, theme: Theme) -> String {
+#[inline]
+fn resolve_color(p: Pixel, theme: Theme) -> Option<ColorKey> {
     let (r, g, b) = match p {
-        Pixel::Rail => (RAIL_RGB[0], RAIL_RGB[1], RAIL_RGB[2]),
+        Pixel::Rail => RAIL_RGB,
         Pixel::Rgb(r, g, b) => (r, g, b),
-        Pixel::Empty => return String::new(),
+        Pixel::Empty => return None,
     };
     match theme {
-        Theme::Original => format!("\x1b[38;2;{r};{g};{b}m"),
-        Theme::Terminal => {
-            let idx = nearest_ansi16(r, g, b);
-            if idx < 8 {
-                format!("\x1b[{}m", 30 + idx)
+        Theme::Original => Some(ColorKey::Rgb(r, g, b)),
+        Theme::Terminal => Some(ColorKey::Ansi16(nearest_ansi16(r, g, b))),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColorKey {
+    Rgb(u8, u8, u8),
+    Ansi16(u8),
+}
+
+#[inline]
+fn push_fg(buf: &mut String, c: ColorKey) {
+    match c {
+        ColorKey::Rgb(r, g, b) => {
+            let _ = write!(buf, "\x1b[38;2;{r};{g};{b}m");
+        }
+        ColorKey::Ansi16(idx) => {
+            let code = if idx < 8 { 30 + idx } else { 90 + (idx - 8) };
+            let _ = write!(buf, "\x1b[{code}m");
+        }
+    }
+}
+
+#[inline]
+fn push_bg(buf: &mut String, c: ColorKey) {
+    match c {
+        ColorKey::Rgb(r, g, b) => {
+            let _ = write!(buf, "\x1b[48;2;{r};{g};{b}m");
+        }
+        ColorKey::Ansi16(idx) => {
+            let code = if idx < 8 { 40 + idx } else { 100 + (idx - 8) };
+            let _ = write!(buf, "\x1b[{code}m");
+        }
+    }
+}
+
+/// Write a single terminal row (paired top/bottom pixel rows) with run-length color deduplication.
+fn write_row_ansi(buf: &mut String, top_row: &[Pixel], bot_row: &[Pixel], theme: Theme) {
+    let mut last_fg: Option<ColorKey> = None;
+    let mut last_bg: Option<ColorKey> = None;
+
+    for (&t, &b) in top_row.iter().zip(bot_row.iter()) {
+        let (fg, bg, ch): (Option<ColorKey>, Option<ColorKey>, char) =
+            if t == Pixel::Rail || b == Pixel::Rail {
+                let other = if t == Pixel::Rail { b } else { t };
+                if other == Pixel::Empty || other == Pixel::Rail {
+                    (resolve_color(Pixel::Rail, theme), None, '─')
+                } else {
+                    let ch = if t == Pixel::Rail { '▄' } else { '▀' };
+                    (resolve_color(other, theme), None, ch)
+                }
             } else {
-                format!("\x1b[{}m", 90 + (idx - 8))
+                match (t, b) {
+                    (Pixel::Empty, Pixel::Empty) => (last_fg, None, ' '),
+                    (Pixel::Empty, bot) => (resolve_color(bot, theme), None, '▄'),
+                    (top, Pixel::Empty) => (resolve_color(top, theme), None, '▀'),
+                    (top, bot) if top == bot => (resolve_color(top, theme), None, '█'),
+                    (top, bot) => (resolve_color(top, theme), resolve_color(bot, theme), '▀'),
+                }
+            };
+
+        if ch == ' ' {
+            if last_bg.is_some() {
+                buf.push_str("\x1b[49m");
+                last_bg = None;
             }
+            buf.push(' ');
+            continue;
         }
-    }
-}
 
-fn bg_code(p: Pixel, theme: Theme) -> String {
-    let (r, g, b) = match p {
-        Pixel::Rail => (RAIL_RGB[0], RAIL_RGB[1], RAIL_RGB[2]),
-        Pixel::Rgb(r, g, b) => (r, g, b),
-        Pixel::Empty => return String::new(),
-    };
-    match theme {
-        Theme::Original => format!("\x1b[48;2;{r};{g};{b}m"),
-        Theme::Terminal => {
-            let idx = nearest_ansi16(r, g, b);
-            if idx < 8 {
-                format!("\x1b[{}m", 40 + idx)
-            } else {
-                format!("\x1b[{}m", 100 + (idx - 8))
+        if fg != last_fg {
+            if let Some(c) = fg {
+                push_fg(buf, c);
             }
+            last_fg = fg;
         }
-    }
-}
-
-fn paint_pair(top: Pixel, bottom: Pixel, theme: Theme) -> String {
-    if top == Pixel::Rail || bottom == Pixel::Rail {
-        let other = if top == Pixel::Rail { bottom } else { top };
-        if other == Pixel::Empty || other == Pixel::Rail {
-            return format!("{}─", fg_code(Pixel::Rail, theme));
+        if bg != last_bg {
+            match bg {
+                Some(c) => push_bg(buf, c),
+                None => buf.push_str("\x1b[49m"),
+            }
+            last_bg = bg;
         }
-        let ch = if top == Pixel::Rail { '▄' } else { '▀' };
-        return format!("{}{}", fg_code(other, theme), ch);
+        buf.push(ch);
     }
-    match (top, bottom) {
-        (Pixel::Empty, Pixel::Empty) => " ".to_string(),
-        (Pixel::Empty, b) => format!("{}▄", fg_code(b, theme)),
-        (t, Pixel::Empty) => format!("{}▀", fg_code(t, theme)),
-        (t, b) if t == b => format!("{}█", fg_code(t, theme)),
-        (t, b) => format!("{}{}▀\x1b[49m", fg_code(t, theme), bg_code(b, theme)),
-    }
-}
-
-/// Scale pixel buffer vertically using nearest sampling to fit shorter terminals dynamically.
-fn scale_rows(rows: Vec<Vec<Pixel>>, target_px_h: usize) -> Vec<Vec<Pixel>> {
-    let src_h = rows.len();
-    let target_even = (target_px_h / 2 * 2).max(20).min(src_h);
-    if target_even == src_h {
-        return rows;
-    }
-    let mut out = Vec::with_capacity(target_even);
-    for y in 0..target_even {
-        let sy = ((y as f64 + 0.5) * src_h as f64 / target_even as f64).floor() as usize;
-        out.push(rows[sy.min(src_h - 1)].clone());
-    }
-    out
+    buf.push_str("\x1b[0m");
 }
 
 pub fn render_to_ansi(scene: &Scene, term_cols: u16, term_rows: u16, theme: Theme) -> RenderedFrame {
@@ -822,20 +852,34 @@ pub fn render_to_ansi(scene: &Scene, term_cols: u16, term_rows: u16, theme: Them
     }
     .max(35);
 
-    // Reserve 1 row for the status line
     let max_art_rows = (term_rows as usize).saturating_sub(1).clamp(10, BASE_HEIGHT / 2);
-    let target_px_h = max_art_rows * 2;
-    let raw = render_pixels(scene, width);
-    let scaled = scale_rows(raw, target_px_h);
-    let actual_art_rows = scaled.len() / 2;
+    let target_even = (max_art_rows * 2).min(BASE_HEIGHT);
+    let grid = render_pixels_flat(scene, width);
 
+    let actual_art_rows = target_even / 2;
     let mut lines = Vec::with_capacity(actual_art_rows);
-    for pair in scaled.chunks_exact(2) {
-        let mut s = String::with_capacity(width * 12);
-        for (&t, &b) in pair[0].iter().zip(pair[1].iter()) {
-            s.push_str(&paint_pair(t, b, theme));
-        }
-        s.push_str("\x1b[0m");
+    for ry in 0..actual_art_rows {
+        let sy_t = if target_even == BASE_HEIGHT {
+            ry * 2
+        } else {
+            (((ry * 2) as f64 + 0.5) * BASE_HEIGHT as f64 / target_even as f64)
+                .floor()
+                .min((BASE_HEIGHT - 1) as f64) as usize
+        };
+        let sy_b = if target_even == BASE_HEIGHT {
+            ry * 2 + 1
+        } else {
+            (((ry * 2 + 1) as f64 + 0.5) * BASE_HEIGHT as f64 / target_even as f64)
+                .floor()
+                .min((BASE_HEIGHT - 1) as f64) as usize
+        };
+        let mut s = String::with_capacity(width * 4);
+        write_row_ansi(
+            &mut s,
+            &grid[sy_t * width..(sy_t + 1) * width],
+            &grid[sy_b * width..(sy_b + 1) * width],
+            theme,
+        );
         lines.push(s);
     }
 
@@ -853,7 +897,6 @@ pub fn render_to_ansi(scene: &Scene, term_cols: u16, term_rows: u16, theme: Them
     }
 }
 
-/// Build a demo Scene matching candy.py's exact 20.5-second loop.
 pub fn demo_scene(seconds: f64, width: usize) -> Scene {
     let fill_duration = PERIOD * 5.0;
     let batch = ((seconds / PERIOD) as usize).min(4);
@@ -924,6 +967,7 @@ pub fn color_reset() -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn renders_both_themes_and_dynamic_sizes() {
@@ -938,5 +982,29 @@ mod tests {
 
         let f_compact = render_to_ansi(&s, 60, 16, Theme::Original);
         assert_eq!(f_compact.lines.len(), 15);
+    }
+
+    #[test]
+    fn ansi_rle_deduplicates_rail_colors() {
+        let s = demo_scene(0.2, 89);
+        let f = render_to_ansi(&s, 90, 25, Theme::Original);
+        // Rail row (y=6 -> terminal row 3) should emit far fewer ESC sequences than 89 cells.
+        let rail_row = f.lines.iter().find(|l| l.contains('─')).unwrap();
+        let esc_count = rail_row.matches("\x1b[38;2;").count();
+        assert!(esc_count < 25, "expected deduplicated ANSI, got {esc_count}");
+    }
+
+    #[test]
+    fn frame_render_is_fast() {
+        // Warm cache
+        let _ = render_to_ansi(&demo_scene(1.0, 89), 90, 25, Theme::Original);
+        let t0 = Instant::now();
+        for i in 0..60 {
+            let s = demo_scene(i as f64 * 0.3, 89);
+            let _ = render_to_ansi(&s, 90, 25, Theme::Original);
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 60.0;
+        let limit = if cfg!(debug_assertions) { 20.0 } else { 2.0 };
+        assert!(avg_ms < limit, "render too slow: {avg_ms:.2} ms/frame (limit {limit})");
     }
 }

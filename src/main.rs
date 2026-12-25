@@ -8,6 +8,7 @@ mod terminal;
 
 use adapters::{RawLog, detect_adapter, pipe, prepare_args, read_stderr_loop};
 use config::{AppConfig, CommandKind, UiMode, ViewMode, parse_cli, usage_text};
+use motion::{PERIOD, RELEASE};
 use render::{demo_scene, gap_for_width, render_to_ansi};
 use sfx::{SfxEvent, SfxPlayer};
 use state::{JobPhase, LiveState, ProgressInput};
@@ -18,7 +19,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use terminal::{TerminalGuard, UserAction, draw_compact_line, draw_eshop, draw_raw_view, poll_action, term_size};
+use terminal::{FrameWriter, TerminalGuard, UserAction, draw_compact_line, poll_actions_until, term_size};
+
+const FRAME_INTERVAL: Duration = Duration::from_nanos(33_333_333);
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -71,10 +74,17 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
         Err(_) => return 1,
     };
 
+    let mut writer = FrameWriter::new();
     let start = Instant::now();
-    let mut last_step = 0usize;
-    let mut wrapped_sfx = false;
+    let mut next_frame = Instant::now();
     let total_demo = 20.5_f64;
+
+    let mut prev_batch = usize::MAX;
+    let mut chain_fired = [false; 4];
+    let mut drop_fired = [false; 4];
+    let mut exit_fired = false;
+    let mut wrap_fired = false;
+    let mut complete_fired = false;
 
     loop {
         let elapsed = start.elapsed().as_secs_f64();
@@ -84,23 +94,62 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
         } else {
             (elapsed % duration) / duration * total_demo
         };
+
+        let fill_dur = PERIOD * 5.0;
+        if phase_t < fill_dur {
+            let batch = ((phase_t / PERIOD) as usize).min(4);
+            let bt = phase_t - batch as f64 * PERIOD;
+            if batch != prev_batch {
+                prev_batch = batch;
+                chain_fired = [false; 4];
+                drop_fired = [false; 4];
+                exit_fired = false;
+                if loop_mode && batch == 0 {
+                    wrap_fired = false;
+                    complete_fired = false;
+                }
+                sfx.play(if batch % 2 == 0 {
+                    SfxEvent::SlideInRight
+                } else {
+                    SfxEvent::SlideInLeft
+                });
+            }
+            for j in 0..4 {
+                if !drop_fired[j] && bt >= RELEASE[j] {
+                    drop_fired[j] = true;
+                    sfx.play(SfxEvent::Drop);
+                }
+                if j > 0 && !chain_fired[j] && bt >= RELEASE[j - 1] + 0.04 {
+                    chain_fired[j] = true;
+                    sfx.play(if batch % 2 == 0 {
+                        SfxEvent::ChainRight
+                    } else {
+                        SfxEvent::ChainLeft
+                    });
+                }
+            }
+            if !exit_fired && bt >= 2.36 {
+                exit_fired = true;
+                sfx.play(if batch % 2 == 0 {
+                    SfxEvent::SlideOutRight
+                } else {
+                    SfxEvent::SlideOutLeft
+                });
+            }
+        } else {
+            if !wrap_fired {
+                wrap_fired = true;
+                sfx.play(SfxEvent::Wrap);
+            }
+            if !complete_fired && phase_t >= fill_dur + 1.0 {
+                complete_fired = true;
+                sfx.play(SfxEvent::Complete);
+            }
+        }
+
         let (cols, rows) = term_size();
         let width = (cols as usize).saturating_sub(1).min(89).max(35);
         let scene = demo_scene(phase_t, width);
-
-        let cur_step = scene.fill_level.floor() as usize;
-        if cur_step > last_step {
-            last_step = cur_step;
-            sfx.play(SfxEvent::Drop);
-        }
-        if scene.wrap_elapsed.is_some() && !wrapped_sfx {
-            wrapped_sfx = true;
-            sfx.play(SfxEvent::Wrap);
-        }
-        if loop_mode && phase_t < 0.2 {
-            last_step = 0;
-            wrapped_sfx = false;
-        }
 
         if cols >= 36 && rows >= 12 {
             let frame = render_to_ansi(&scene, cols, rows, cfg.theme);
@@ -108,7 +157,7 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
                 "Demo {:4.1}s / {:4.1}s  (theme: {:?}, Ctrl+C to quit)",
                 phase_t, duration, cfg.theme
             );
-            let _ = draw_eshop(&frame.lines, &status, cols, rows);
+            let _ = writer.draw_eshop(&frame.lines, &status, cols, rows);
         } else {
             let _ = draw_compact_line(&format!("Demo {:4.1}s", phase_t), cols);
         }
@@ -116,9 +165,16 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
         if done {
             break;
         }
-        match poll_action(Duration::from_millis(33)) {
-            UserAction::Cancel => return 130,
-            _ => {}
+
+        next_frame += FRAME_INTERVAL;
+        let now = Instant::now();
+        if next_frame < now {
+            next_frame = now;
+        }
+        for act in poll_actions_until(next_frame) {
+            if act == UserAction::Cancel {
+                return 130;
+            }
         }
     }
     0
@@ -140,6 +196,7 @@ fn run_pipe_mode(cfg: &AppConfig, total: Option<u64>) -> i32 {
         } else {
             None
         };
+        let mut writer = FrameWriter::new();
         let mut state = LiveState::new(
             cfg.click_to_open,
             cfg.auto_open_seconds,
@@ -148,6 +205,7 @@ fn run_pipe_mode(cfg: &AppConfig, total: Option<u64>) -> i32 {
         );
         let mut view = cfg.initial_view;
         let mut last_tick = Instant::now();
+        let mut next_frame = Instant::now();
         let mut last_gift_rect = None;
 
         loop {
@@ -185,40 +243,57 @@ fn run_pipe_mode(cfg: &AppConfig, total: Option<u64>) -> i32 {
             let (cols, rows) = term_size();
             let status = state.summary_line(cols as usize);
             if guard.is_some() && cols >= 36 && rows >= 12 {
-                last_gift_rect = render_view(&state, &raw_log, view, cfg, &status, cols, rows);
+                last_gift_rect =
+                    render_view(&mut writer, &state, &raw_log, view, cfg, &status, cols, rows);
             } else {
                 let _ = draw_compact_line(&status, cols);
             }
 
-            match poll_action(Duration::from_millis(33)) {
-                UserAction::Cancel => {
-                    state.mark_cancelled();
-                    exit_code = 130;
-                    break;
-                }
-                UserAction::ToggleView => {
-                    view = if view == ViewMode::Eshop {
-                        ViewMode::Raw
-                    } else {
-                        ViewMode::Eshop
-                    };
-                }
-                UserAction::ClickAt(c, r) => {
-                    if state.phase == JobPhase::WaitingClick && hit_gift(last_gift_rect, c, r) {
-                        state.trigger_open();
+            next_frame += FRAME_INTERVAL;
+            if next_frame < Instant::now() {
+                next_frame = Instant::now();
+            }
+            for act in poll_actions_until(next_frame) {
+                match act {
+                    UserAction::Cancel => {
+                        state.mark_cancelled();
+                        exit_code = 130;
+                        break;
+                    }
+                    UserAction::ToggleView => {
+                        view = if view == ViewMode::Eshop {
+                            ViewMode::Raw
+                        } else {
+                            ViewMode::Eshop
+                        };
+                    }
+                    UserAction::ClickAt(c, r) => {
+                        if state.phase == JobPhase::WaitingClick && hit_gift(last_gift_rect, c, r)
+                        {
+                            state.trigger_open();
+                        }
+                    }
+                    UserAction::OpenKey => {
+                        if state.phase == JobPhase::WaitingClick {
+                            state.trigger_open();
+                        }
                     }
                 }
-                UserAction::OpenKey => {
-                    if state.phase == JobPhase::WaitingClick {
-                        state.trigger_open();
-                    }
-                }
-                UserAction::None => {}
+            }
+            if exit_code == 130 {
+                break;
             }
         }
-        // Finish post-success wrap / click-to-open animation if succeeded
         if exit_code == 0 && !state.is_done() && guard.is_some() {
-            finish_animation_loop(&mut state, &raw_log, &mut view, cfg, &sfx, &mut last_gift_rect);
+            finish_animation_loop(
+                &mut writer,
+                &mut state,
+                &raw_log,
+                &mut view,
+                cfg,
+                &sfx,
+                &mut last_gift_rect,
+            );
         }
         if let Some(g) = &mut guard {
             g.leave();
@@ -250,7 +325,6 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
         (args.to_vec(), false)
     };
 
-    // Transparent pass-through when UI is disabled or args are unsafe to wrap.
     if !adapter_ok || (!use_tui && !use_line) {
         return run_passthrough(program, args);
     }
@@ -286,6 +360,7 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
     } else {
         None
     };
+    let mut writer = FrameWriter::new();
 
     let mut state = LiveState::new(
         cfg.click_to_open,
@@ -295,6 +370,7 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
     );
     let mut view = cfg.initial_view;
     let mut last_tick = Instant::now();
+    let mut next_frame = Instant::now();
     let mut last_gift_rect = None;
     let mut child_exit: Option<i32> = None;
     let mut cancelled = false;
@@ -338,49 +414,64 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
         let (cols, rows) = term_size();
         let status = state.summary_line(cols as usize);
         if guard.is_some() && cols >= 36 && rows >= 12 {
-            last_gift_rect = render_view(&state, &raw_log, view, cfg, &status, cols, rows);
+            last_gift_rect =
+                render_view(&mut writer, &state, &raw_log, view, cfg, &status, cols, rows);
         } else {
             let _ = draw_compact_line(&status, cols);
         }
 
-        match poll_action(Duration::from_millis(33)) {
-            UserAction::Cancel => {
-                cancelled = true;
-                let _ = child.kill();
-                let status = child.wait().ok();
-                child_exit = Some(status.and_then(|s| s.code()).unwrap_or(130));
-                state.mark_cancelled();
-                break;
-            }
-            UserAction::ToggleView => {
-                view = if view == ViewMode::Eshop {
-                    ViewMode::Raw
-                } else {
-                    ViewMode::Eshop
-                };
-            }
-            UserAction::ClickAt(c, r) => {
-                if state.phase == JobPhase::WaitingClick && hit_gift(last_gift_rect, c, r) {
-                    state.trigger_open();
+        next_frame += FRAME_INTERVAL;
+        if next_frame < Instant::now() {
+            next_frame = Instant::now();
+        }
+        for act in poll_actions_until(next_frame) {
+            match act {
+                UserAction::Cancel => {
+                    cancelled = true;
+                    let _ = child.kill();
+                    let status = child.wait().ok();
+                    child_exit = Some(status.and_then(|s| s.code()).unwrap_or(130));
+                    state.mark_cancelled();
+                    break;
+                }
+                UserAction::ToggleView => {
+                    view = if view == ViewMode::Eshop {
+                        ViewMode::Raw
+                    } else {
+                        ViewMode::Eshop
+                    };
+                }
+                UserAction::ClickAt(c, r) => {
+                    if state.phase == JobPhase::WaitingClick && hit_gift(last_gift_rect, c, r) {
+                        state.trigger_open();
+                    }
+                }
+                UserAction::OpenKey => {
+                    if state.phase == JobPhase::WaitingClick {
+                        state.trigger_open();
+                    }
                 }
             }
-            UserAction::OpenKey => {
-                if state.phase == JobPhase::WaitingClick {
-                    state.trigger_open();
-                }
-            }
-            UserAction::None => {}
+        }
+        if cancelled {
+            break;
         }
     }
 
     let final_code = child_exit.unwrap_or(1);
 
-    // After success, finish landing + wrapping + click-to-open animation
     if final_code == 0 && !cancelled && guard.is_some() && !state.is_done() {
-        finish_animation_loop(&mut state, &raw_log, &mut view, cfg, &sfx, &mut last_gift_rect);
+        finish_animation_loop(
+            &mut writer,
+            &mut state,
+            &raw_log,
+            &mut view,
+            cfg,
+            &sfx,
+            &mut last_gift_rect,
+        );
     }
 
-    // Leave Alternate Screen so the gift disappears, then print captured raw output.
     if let Some(g) = &mut guard {
         g.leave();
     } else if use_line {
@@ -398,6 +489,7 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
 }
 
 fn finish_animation_loop(
+    writer: &mut FrameWriter,
     state: &mut LiveState,
     raw_log: &Arc<Mutex<RawLog>>,
     view: &mut ViewMode,
@@ -406,6 +498,7 @@ fn finish_animation_loop(
     last_gift_rect: &mut Option<(u16, u16, u16, u16)>,
 ) {
     let mut last_tick = Instant::now();
+    let mut next_frame = Instant::now();
     while !state.is_done() {
         let now = Instant::now();
         let dt = now.duration_since(last_tick).as_secs_f64();
@@ -417,38 +510,46 @@ fn finish_animation_loop(
         let (cols, rows) = term_size();
         let status = state.summary_line(cols as usize);
         if cols >= 36 && rows >= 12 {
-            *last_gift_rect = render_view(state, raw_log, *view, cfg, &status, cols, rows);
+            *last_gift_rect =
+                render_view(writer, state, raw_log, *view, cfg, &status, cols, rows);
         } else {
             let _ = draw_compact_line(&status, cols);
         }
-        match poll_action(Duration::from_millis(33)) {
-            UserAction::Cancel => {
-                state.mark_cancelled();
-                break;
-            }
-            UserAction::ToggleView => {
-                *view = if *view == ViewMode::Eshop {
-                    ViewMode::Raw
-                } else {
-                    ViewMode::Eshop
-                };
-            }
-            UserAction::ClickAt(c, r) => {
-                if state.phase == JobPhase::WaitingClick && hit_gift(*last_gift_rect, c, r) {
-                    state.trigger_open();
+        next_frame += FRAME_INTERVAL;
+        if next_frame < Instant::now() {
+            next_frame = Instant::now();
+        }
+        for act in poll_actions_until(next_frame) {
+            match act {
+                UserAction::Cancel => {
+                    state.mark_cancelled();
+                    return;
+                }
+                UserAction::ToggleView => {
+                    *view = if *view == ViewMode::Eshop {
+                        ViewMode::Raw
+                    } else {
+                        ViewMode::Eshop
+                    };
+                }
+                UserAction::ClickAt(c, r) => {
+                    if state.phase == JobPhase::WaitingClick && hit_gift(*last_gift_rect, c, r) {
+                        state.trigger_open();
+                    }
+                }
+                UserAction::OpenKey => {
+                    if state.phase == JobPhase::WaitingClick {
+                        state.trigger_open();
+                    }
                 }
             }
-            UserAction::OpenKey => {
-                if state.phase == JobPhase::WaitingClick {
-                    state.trigger_open();
-                }
-            }
-            UserAction::None => {}
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_view(
+    writer: &mut FrameWriter,
     state: &LiveState,
     raw_log: &Arc<Mutex<RawLog>>,
     view: ViewMode,
@@ -463,15 +564,12 @@ fn render_view(
             let gap = gap_for_width(width);
             let scene = state.to_scene(width, gap);
             let frame = render_to_ansi(&scene, cols, rows, cfg.theme);
-            let _ = draw_eshop(&frame.lines, status, cols, rows);
+            let _ = writer.draw_eshop(&frame.lines, status, cols, rows);
             frame.gift_rect
         }
         ViewMode::Raw => {
-            let lines = raw_log
-                .lock()
-                .map(|l| l.snapshot())
-                .unwrap_or_default();
-            let _ = draw_raw_view(&lines, status, cols, rows);
+            let lines = raw_log.lock().map(|l| l.snapshot()).unwrap_or_default();
+            let _ = writer.draw_raw_view(&lines, status, cols, rows);
             None
         }
     }

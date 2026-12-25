@@ -6,10 +6,24 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SfxEvent {
-    Slide,
+    SlideInRight,
+    ChainRight,
+    SlideOutRight,
+    SlideInLeft,
+    ChainLeft,
+    SlideOutLeft,
     Drop,
     Wrap,
     Complete,
+}
+
+#[derive(Clone)]
+struct SharedBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
 }
 
 pub struct SfxPlayer {
@@ -41,29 +55,75 @@ impl SfxPlayer {
         }
 
         let mut buffers = HashMap::new();
-        let candidates: [(SfxEvent, &[&str]); 4] = [
+        let candidates: [(SfxEvent, &[&str]); 9] = [
             (
-                SfxEvent::Drop,
-                &["SE_CANDY_DROP.wav", "drop.wav", "0043 SE_CANDY_DROP.wav"],
-            ),
-            (
-                SfxEvent::Slide,
+                SfxEvent::SlideInRight,
                 &[
-                    "SE_CRANE_SLIDE_TO_RIGHT_IN_LEFT.wav",
-                    "slide.wav",
                     "0032 SE_CRANE_SLIDE_TO_RIGHT_IN_LEFT.wav",
+                    "SE_CRANE_SLIDE_TO_RIGHT_IN_LEFT.wav",
+                    "slide_in_right.wav",
+                    "slide.wav",
                 ],
             ),
             (
+                SfxEvent::ChainRight,
+                &[
+                    "0033 SE_CRANE_SLIDE_TO_RIGHT_IN_CENTER.wav",
+                    "SE_CRANE_SLIDE_TO_RIGHT_IN_CENTER.wav",
+                    "chain_right.wav",
+                    "chain.wav",
+                ],
+            ),
+            (
+                SfxEvent::SlideOutRight,
+                &[
+                    "0034 SE_CRANE_SLIDE_TO_RIGHT_IN_RIGHT.wav",
+                    "SE_CRANE_SLIDE_TO_RIGHT_IN_RIGHT.wav",
+                    "slide_out_right.wav",
+                    "slide.wav",
+                ],
+            ),
+            (
+                SfxEvent::SlideInLeft,
+                &[
+                    "0035 SE_CRANE_SLIDE_TO_LEFT_IN_RIGHT.wav",
+                    "SE_CRANE_SLIDE_TO_LEFT_IN_RIGHT.wav",
+                    "slide_in_left.wav",
+                    "slide.wav",
+                ],
+            ),
+            (
+                SfxEvent::ChainLeft,
+                &[
+                    "0036 SE_CRANE_SLIDE_TO_LEFT_IN_CENTER.wav",
+                    "SE_CRANE_SLIDE_TO_LEFT_IN_CENTER.wav",
+                    "chain_left.wav",
+                    "chain.wav",
+                ],
+            ),
+            (
+                SfxEvent::SlideOutLeft,
+                &[
+                    "0037 SE_CRANE_SLIDE_TO_LEFT_IN_LEFT.wav",
+                    "SE_CRANE_SLIDE_TO_LEFT_IN_LEFT.wav",
+                    "slide_out_left.wav",
+                    "slide.wav",
+                ],
+            ),
+            (
+                SfxEvent::Drop,
+                &["0043 SE_CANDY_DROP.wav", "SE_CANDY_DROP.wav", "drop.wav"],
+            ),
+            (
                 SfxEvent::Wrap,
-                &["SE_WRAPPING.wav", "wrap.wav", "0044 SE_WRAPPING.wav"],
+                &["0044 SE_WRAPPING.wav", "SE_WRAPPING.wav", "wrap.wav"],
             ),
             (
                 SfxEvent::Complete,
                 &[
+                    "0045 SE_DOWNLOAD_COMPLETE.wav",
                     "SE_DOWNLOAD_COMPLETE.wav",
                     "complete.wav",
-                    "0045 SE_DOWNLOAD_COMPLETE.wav",
                 ],
             ),
         ];
@@ -102,7 +162,7 @@ impl SfxPlayer {
         if self.volume <= 0.001 {
             return;
         }
-        let cursor = Cursor::new(Arc::clone(bytes).as_slice().to_vec());
+        let cursor = Cursor::new(SharedBytes(Arc::clone(bytes)));
         if let Ok(source) = rodio::Decoder::new(cursor) {
             if let Ok(sink) = rodio::Sink::try_new(handle) {
                 sink.set_volume(self.volume);
