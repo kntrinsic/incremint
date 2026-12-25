@@ -87,7 +87,7 @@ incremint [OPTIONS] demo [--loop] [--duration <SECS>]
 
 1. `./incremint.toml`
 2. Windows: `%APPDATA%\incremint\config.toml`
-3. Linux / WSL: `$XDG_CONFIG_HOME/incremint/config.toml`（未設定時は `~/.config/incremint/config.toml`）
+3. Linux / WSL / macOS: `$XDG_CONFIG_HOME/incremint/config.toml`（未設定時は `~/.config/incremint/config.toml`）
 
 テンプレートは [config.example.toml](config.example.toml) を参照してください。
 
