@@ -723,12 +723,13 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
     const GLINT_ANSI: u8 = 15;
     const BOX_EDGE_ANSI: u8 = 7;
     const BOX_HI_ANSI: u8 = 15;
-    const LIQ_TOP_ANSI: u8 = 11;
-    const LIQ_UP_ANSI: u8 = 11;
-    const LIQ_LOW_ANSI: u8 = 3;
+    const LIQ_TOP_ANSI: u8 = 9;
+    const LIQ_UP_ANSI: u8 = 9;
+    const LIQ_LOW_ANSI: u8 = 1;
     const GIFT_TOP_ANSI: u8 = 15;
-    const GIFT_BOT_ANSI: u8 = 11;
-    const RIBBON_ANSI: u8 = 3;
+    const GIFT_MID_ANSI: u8 = 11;
+    const GIFT_BOT_ANSI: u8 = 3;
+    const RIBBON_ANSI: u8 = 1;
     const BOW_MAIN_ANSI: u8 = 9;
     const BOW_SHADOW_ANSI: u8 = 1;
 
@@ -854,7 +855,13 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
                 for x in x_start..=x_end {
                     let lx = x as f64 - mid_f;
                     if sd_rounded_box(lx, ly, GIFT_HALF_W, GIFT_HALF_H, GIFT_RADIUS) <= 0.0 {
-                        let mut c = if ly < 0.0 { GIFT_TOP_ANSI } else { GIFT_BOT_ANSI };
+                        let mut c = if ly < -2.5 {
+                            GIFT_TOP_ANSI
+                        } else if ly <= 2.5 {
+                            GIFT_MID_ANSI
+                        } else {
+                            GIFT_BOT_ANSI
+                        };
                         let ax = lx.abs();
                         if ax <= 1.0 && (8.0 - ly) <= 17.0 * v_prog {
                             c = RIBBON_ANSI;
@@ -959,15 +966,60 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
     grid
 }
 
+fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let nearest_idx = |v: u8| -> usize {
+        let mut best = 0usize;
+        let mut best_d = i32::MAX;
+        for (i, &lv) in LEVELS.iter().enumerate() {
+            let d = (v as i32 - lv as i32).abs();
+            if d < best_d {
+                best_d = d;
+                best = i;
+            }
+        }
+        best
+    };
+    let ri = nearest_idx(r);
+    let gi = nearest_idx(g);
+    let bi = nearest_idx(b);
+    let cube_code = (16 + 36 * ri + 6 * gi + bi) as u8;
+    let dist = |pr: u8, pg: u8, pb: u8| -> i32 {
+        let dr = r as i32 - pr as i32;
+        let dg = g as i32 - pg as i32;
+        let db = b as i32 - pb as i32;
+        3 * dr * dr + 4 * dg * dg + 2 * db * db
+    };
+    let cube_dist = dist(LEVELS[ri], LEVELS[gi], LEVELS[bi]);
+
+    // 24-step grayscale ramp (232..=255): 8 + 10*k
+    let avg = (r as i32 + g as i32 + b as i32) / 3;
+    let gk = ((avg - 8 + 5) / 10).clamp(0, 23) as u8;
+    let gv = 8 + 10 * gk;
+    let gray_dist = dist(gv, gv, gv);
+
+    if gray_dist < cube_dist {
+        232 + gk
+    } else {
+        cube_code
+    }
+}
+
 #[inline]
 fn resolve_color(p: Pixel, theme: Theme) -> Option<ColorKey> {
     match p {
         Pixel::Empty => None,
         Pixel::Rail => match theme {
-            Theme::Original => Some(ColorKey::Rgb(RAIL_RGB.0, RAIL_RGB.1, RAIL_RGB.2)),
-            Theme::Terminal => Some(ColorKey::Ansi16(3)),
+            Theme::TrueColor => Some(ColorKey::Rgb(RAIL_RGB.0, RAIL_RGB.1, RAIL_RGB.2)),
+            Theme::Ansi256 => Some(ColorKey::Ansi256(rgb_to_ansi256(
+                RAIL_RGB.0, RAIL_RGB.1, RAIL_RGB.2,
+            ))),
+            Theme::Ansi16 => Some(ColorKey::Ansi16(3)),
         },
-        Pixel::Rgb(r, g, b) => Some(ColorKey::Rgb(r, g, b)),
+        Pixel::Rgb(r, g, b) => match theme {
+            Theme::Ansi256 => Some(ColorKey::Ansi256(rgb_to_ansi256(r, g, b))),
+            _ => Some(ColorKey::Rgb(r, g, b)),
+        },
         Pixel::Ansi(idx) => Some(ColorKey::Ansi16(idx)),
     }
 }
@@ -975,6 +1027,7 @@ fn resolve_color(p: Pixel, theme: Theme) -> Option<ColorKey> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColorKey {
     Rgb(u8, u8, u8),
+    Ansi256(u8),
     Ansi16(u8),
 }
 
@@ -983,6 +1036,9 @@ fn push_fg(buf: &mut String, c: ColorKey) {
     match c {
         ColorKey::Rgb(r, g, b) => {
             let _ = write!(buf, "\x1b[38;2;{r};{g};{b}m");
+        }
+        ColorKey::Ansi256(n) => {
+            let _ = write!(buf, "\x1b[38;5;{n}m");
         }
         ColorKey::Ansi16(idx) => {
             let code = if idx < 8 { 30 + idx } else { 90 + (idx - 8) };
@@ -996,6 +1052,9 @@ fn push_bg(buf: &mut String, c: ColorKey) {
     match c {
         ColorKey::Rgb(r, g, b) => {
             let _ = write!(buf, "\x1b[48;2;{r};{g};{b}m");
+        }
+        ColorKey::Ansi256(n) => {
+            let _ = write!(buf, "\x1b[48;5;{n}m");
         }
         ColorKey::Ansi16(idx) => {
             let code = if idx < 8 { 40 + idx } else { 100 + (idx - 8) };
@@ -1068,8 +1127,8 @@ pub fn render_to_ansi(scene: &Scene, term_cols: u16, term_rows: u16, theme: Them
     let max_art_rows = (term_rows as usize).saturating_sub(1).clamp(10, BASE_HEIGHT / 2);
     let target_even = (max_art_rows * 2).min(BASE_HEIGHT);
     let grid = match theme {
-        Theme::Original => render_pixels_flat(scene, width),
-        Theme::Terminal => render_pixels_terminal(scene, width),
+        Theme::TrueColor | Theme::Ansi256 => render_pixels_flat(scene, width),
+        Theme::Ansi16 => render_pixels_terminal(scene, width),
     };
 
     let actual_art_rows = target_even / 2;
@@ -1186,27 +1245,45 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn renders_both_themes_and_dynamic_sizes() {
+    fn renders_all_three_themes_and_dynamic_sizes() {
         let s = demo_scene(1.1, 89);
-        let f_orig = render_to_ansi(&s, 90, 25, Theme::Original);
+        let f_orig = render_to_ansi(&s, 90, 25, Theme::TrueColor);
         assert_eq!(f_orig.lines.len(), 24);
         assert!(f_orig.lines.iter().any(|l| l.contains('─')));
+        assert!(f_orig.lines.iter().any(|l| l.contains("38;2;")));
 
-        let f_term = render_to_ansi(&s, 90, 25, Theme::Terminal);
-        assert_eq!(f_term.lines.len(), 24);
-        assert!(f_term.lines.iter().all(|l| !l.contains("38;2;") && !l.contains("48;2;")));
-        // Empty box interior should stay transparent (no forced black 0/40 fill).
-        assert!(f_term.lines.iter().all(|l| !l.contains("\x1b[30m") && !l.contains("\x1b[40m")));
+        let f_256 = render_to_ansi(&s, 90, 25, Theme::Ansi256);
+        assert_eq!(f_256.lines.len(), 24);
+        assert!(f_256.lines.iter().any(|l| l.contains("38;5;")));
+        assert!(f_256.lines.iter().all(|l| !l.contains("38;2;") && !l.contains("48;2;")));
 
-        let f_compact = render_to_ansi(&s, 60, 16, Theme::Original);
+        let f_16 = render_to_ansi(&s, 90, 25, Theme::Ansi16);
+        assert_eq!(f_16.lines.len(), 24);
+        assert!(f_16
+            .lines
+            .iter()
+            .all(|l| !l.contains("38;2;") && !l.contains("48;2;") && !l.contains("38;5;") && !l.contains("48;5;")));
+        assert!(f_16.lines.iter().all(|l| !l.contains("\x1b[30m") && !l.contains("\x1b[40m")));
+
+        let f_compact = render_to_ansi(&s, 60, 16, Theme::TrueColor);
         assert_eq!(f_compact.lines.len(), 15);
+    }
+
+    #[test]
+    fn rgb_to_ansi256_maps_cube_and_gray_accurately() {
+        // Pure orange-amber rail (#fda700) -> cube (5, 3, 0) = 16 + 180 + 18 = 214
+        assert_eq!(rgb_to_ansi256(253, 167, 0), 214);
+        // Mid-neutral grey -> grayscale ramp 232..=255
+        let g = rgb_to_ansi256(128, 128, 128);
+        assert!((232..=255).contains(&g), "expected grayscale ramp, got {g}");
+        // Bright white -> 231 (5,5,5)
+        assert_eq!(rgb_to_ansi256(255, 255, 255), 231);
     }
 
     #[test]
     fn ansi_rle_deduplicates_rail_colors() {
         let s = demo_scene(0.2, 89);
-        let f = render_to_ansi(&s, 90, 25, Theme::Original);
-        // Rail row (y=6 -> terminal row 3) should emit far fewer ESC sequences than 89 cells.
+        let f = render_to_ansi(&s, 90, 25, Theme::TrueColor);
         let rail_row = f.lines.iter().find(|l| l.contains('─')).unwrap();
         let esc_count = rail_row.matches("\x1b[38;2;").count();
         assert!(esc_count < 25, "expected deduplicated ANSI, got {esc_count}");
@@ -1214,12 +1291,11 @@ mod tests {
 
     #[test]
     fn frame_render_is_fast() {
-        // Warm cache
-        let _ = render_to_ansi(&demo_scene(1.0, 89), 90, 25, Theme::Original);
+        let _ = render_to_ansi(&demo_scene(1.0, 89), 90, 25, Theme::TrueColor);
         let t0 = Instant::now();
         for i in 0..60 {
             let s = demo_scene(i as f64 * 0.3, 89);
-            let _ = render_to_ansi(&s, 90, 25, Theme::Original);
+            let _ = render_to_ansi(&s, 90, 25, Theme::TrueColor);
         }
         let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 60.0;
         let limit = if cfg!(debug_assertions) { 20.0 } else { 2.0 };

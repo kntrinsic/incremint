@@ -8,8 +8,8 @@
 [ui]
 # auto | line | off
 mode = "auto"
-# original (24-bit TrueColor) | terminal (ANSI 16色パレット)
-theme = "original"
+# truecolor (original) | ansi256 | ansi16 (terminal)
+theme = "truecolor"
 # 初期表示ビュー: eshop | raw (実行中に Tab / v で切替可能)
 initial_view = "eshop"
 # 完了後、プレゼントをクリック（または Enter/Space）するまで待って開封アニメーションを再生する

@@ -14,8 +14,25 @@ pub enum UiMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
-    Original,
-    Terminal,
+    #[serde(alias = "original")]
+    TrueColor,
+    #[serde(alias = "256")]
+    Ansi256,
+    #[serde(alias = "terminal", alias = "16")]
+    Ansi16,
+}
+
+impl Theme {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "truecolor" | "original" => Ok(Theme::TrueColor),
+            "ansi256" | "256" => Ok(Theme::Ansi256),
+            "ansi16" | "terminal" | "16" => Ok(Theme::Ansi16),
+            _ => Err(format!(
+                "invalid --theme value: {s} (expected truecolor|ansi256|ansi16)"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -43,7 +60,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             ui_mode: UiMode::Auto,
-            theme: Theme::Original,
+            theme: Theme::TrueColor,
             initial_view: ViewMode::Eshop,
             click_to_open: true,
             auto_open_seconds: 0.0,
@@ -209,12 +226,8 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
             }
             "--theme" => {
                 i += 1;
-                let v = args.get(i).ok_or("--theme requires original|terminal")?;
-                theme = Some(match v.as_str() {
-                    "original" => Theme::Original,
-                    "terminal" => Theme::Terminal,
-                    _ => return Err(format!("invalid --theme value: {v}")),
-                });
+                let v = args.get(i).ok_or("--theme requires truecolor|ansi256|ansi16")?;
+                theme = Some(Theme::parse(v)?);
             }
             "--view" => {
                 i += 1;
@@ -302,12 +315,8 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
                         }
                         "--theme" => {
                             i += 1;
-                            let v = args.get(i).ok_or("--theme requires original|terminal")?;
-                            theme = Some(match v.as_str() {
-                                "original" => Theme::Original,
-                                "terminal" => Theme::Terminal,
-                                _ => return Err(format!("invalid --theme value: {v}")),
-                            });
+                            let v = args.get(i).ok_or("--theme requires truecolor|ansi256|ansi16")?;
+                            theme = Some(Theme::parse(v)?);
                         }
                         "--ui" => {
                             i += 1;
@@ -400,8 +409,8 @@ USAGE:
 OPTIONS:
   --config <PATH>         TOML config file path
   --ui <auto|line|off>    Display mode (default: auto)
-  --theme <original|terminal>
-                          Color palette (default: original)
+  --theme <truecolor|ansi256|ansi16>
+                          Color palette (default: truecolor; aliases: original, terminal)
   --view <eshop|raw>      Initial view (toggle with Tab or v)
   --click-to-open         Wait for click/Enter/Space on wrapped gift (default)
   --no-wait-click         Do not wait for click after wrapping
@@ -433,7 +442,7 @@ mod tests {
             "https://example.org/a",
         ]))
         .unwrap();
-        assert_eq!(p.config.theme, Theme::Terminal);
+        assert_eq!(p.config.theme, Theme::Ansi16);
         assert!(!p.config.click_to_open);
         match p.command {
             CommandKind::Wrap { program, args } => {
@@ -480,7 +489,7 @@ sfx_dir = "sfx"
         .unwrap();
         let mut cfg = AppConfig::default();
         apply_file_config(&mut cfg, fc);
-        assert_eq!(cfg.theme, Theme::Terminal);
+        assert_eq!(cfg.theme, Theme::Ansi16);
         assert!(!cfg.click_to_open);
         assert!((cfg.auto_open_seconds - 2.5).abs() < 1e-9);
         assert!(cfg.sfx_enabled);
