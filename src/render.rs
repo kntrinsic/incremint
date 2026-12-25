@@ -848,24 +848,12 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
         let split_dy = -open * 3.0;
         let v_prog = smoothstep(0.0, 0.28, finish);
         let h_prog = smoothstep(0.05, 0.30, finish);
-        // At GIFT_CY=35, each pair starts on an odd local row (-7, -5, ...).
-        // . keeps the layer below, # catches light, r marks a fold or shadow.
-        const BOW: [&[u8; 15]; 14] = [
-            b".##.........##.",
-            b".###.......##r.",
-            b"####r.....####r",
-            b"#..##r...##r..r",
-            b"#...#rrrrr#...r",
-            b"##rrr###rrrrr#r",
-            b"r###r###rr###rr",
-            b"rrrrr##rrrrrrrr",
-            b"...##rrrrr#r...",
-            b"..##rr...r##r..",
-            b".##rr.....r##r.",
-            b"###r.......r##r",
-            b"#.rr.......r.rr",
-            b"..r.........r..",
-        ];
+        let bow_t = clamp01((finish - 0.12) / 0.26);
+        let bow_scale = if bow_t > 0.0 {
+            0.1 + 0.9 * ease_out_back(bow_t)
+        } else {
+            0.0
+        };
         if open < 0.90 {
             // Move the entire sprite together during the idle bob.
             let center_y = GIFT_CY + box_offset_y.round();
@@ -875,23 +863,43 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
                     let lx = x as f64 - mid_f;
                     if sd_rounded_box(lx, ly, GIFT_HALF_W, GIFT_HALF_H, GIFT_RADIUS) <= 0.0 {
                         let ax = lx.abs();
-                        let mut c = if lx >= 7.0 || ly >= 5.0 {
-                            GIFT_BOT_ANSI
-                        } else {
-                            GIFT_TOP_ANSI
-                        };
+                        // At GIFT_CY=35, rows -1/0 share a cell, +1 starts the lower shadow.
+                        let mut c = if ly < 1.0 { GIFT_TOP_ANSI } else { GIFT_BOT_ANSI };
                         if ax <= 1.0 && 8.0 - ly <= 17.0 * v_prog {
                             c = if lx < 0.0 { RIBBON_HIGHLIGHT_ANSI } else { RIBBON_ANSI };
                         }
-                        if (-1.0..=0.0).contains(&ly) && 8.0 - ax <= 9.0 * h_prog {
+                        if ly.abs() <= 1.0 && 8.0 - ax <= 9.0 * h_prog {
                             c = if ly < 0.0 { RIBBON_HIGHLIGHT_ANSI } else { RIBBON_ANSI };
                         }
-                        if finish >= 0.12 && ax <= 7.0 && (-7.0..=6.0).contains(&ly) {
-                            c = match BOW[(ly + 7.0) as usize][(lx + 7.0) as usize] {
-                                b'#' => BOW_MAIN_ANSI,
-                                b'r' => BOW_SHADOW_ANSI,
-                                _ => c,
-                            };
+                        if bow_scale > 0.02 {
+                            let bx = ax / bow_scale;
+                            let by = ly / bow_scale;
+                            if by > 1.0 && by < 7.2 {
+                                let offset = bx - (by * 0.83 + 1.12);
+                                if (offset.abs() - 1.96).max((bx - 5.7).min(by - 5.1)) <= 0.0 {
+                                    let lit = if lx > 0.0 { offset < 1.0 } else { offset > -1.0 };
+                                    c = if lit { BOW_MAIN_ANSI } else { BOW_SHADOW_ANSI };
+                                }
+                            }
+
+                            // WRIcon_00 has solid folded loops with a dark return underneath.
+                            let u = (bx - 4.1) / 3.85;
+                            let rise = (1.0 - u * u).max(0.0).sqrt();
+                            let top = -0.65 - 3.1 * rise - 1.15 * u;
+                            let bottom = 0.25 + 1.05 * rise - 0.3 * u;
+                            if u.abs() < 1.02 && by >= top - 0.2 && by <= bottom + 0.65 {
+                                let crease = -1.04 * rise - 0.26 * u;
+                                let lit = by <= crease || (by >= bottom - 1.45 && by <= bottom - 0.85);
+                                c = if lit { BOW_MAIN_ANSI } else { BOW_SHADOW_ANSI };
+                            }
+
+                            let knot = sd_rounded_box(bx, by + 0.1, 1.55, 1.85, 0.72);
+                            if knot < 0.95 {
+                                c = BOW_SHADOW_ANSI;
+                            }
+                            if knot < 0.0 && lx / bow_scale + by < 1.0 {
+                                c = BOW_MAIN_ANSI;
+                            }
                         }
                         let tx = if open > 0.01 {
                             let side = if lx < 0.0 { -1.0 } else { 1.0 };
