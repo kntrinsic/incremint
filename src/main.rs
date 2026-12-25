@@ -219,7 +219,7 @@ fn run_pipe_mode(cfg: &AppConfig, total: Option<u64>) -> i32 {
             None
         };
         let mut writer = FrameWriter::new();
-        let style = RenderStyle::from_config(cfg);
+        let mut style = LiveStyle::new(cfg);
         let mut state = LiveState::new(
             cfg.click_to_open,
             cfg.auto_open_seconds,
@@ -267,7 +267,7 @@ fn run_pipe_mode(cfg: &AppConfig, total: Option<u64>) -> i32 {
             let status = state.summary_line(cols as usize);
             if guard.is_some() && cols >= 20 && rows >= 6 {
                 last_gift_rect =
-                    render_view(&mut writer, &state, &raw_log, view, &style, &status, cols, rows);
+                    render_view(&mut writer, &state, &raw_log, view, &mut style, &status, cols, rows);
             } else {
                 let _ = draw_compact_line(&status, cols);
             }
@@ -313,7 +313,7 @@ fn run_pipe_mode(cfg: &AppConfig, total: Option<u64>) -> i32 {
                 &mut state,
                 &raw_log,
                 &mut view,
-                &style,
+                &mut style,
                 &sfx,
                 &mut last_gift_rect,
             );
@@ -384,7 +384,7 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
         None
     };
     let mut writer = FrameWriter::new();
-    let style = RenderStyle::from_config(cfg);
+    let mut style = LiveStyle::new(cfg);
 
     let mut state = LiveState::new(
         cfg.click_to_open,
@@ -439,7 +439,7 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
         let status = state.summary_line(cols as usize);
         if guard.is_some() && cols >= 20 && rows >= 6 {
             last_gift_rect =
-                render_view(&mut writer, &state, &raw_log, view, &style, &status, cols, rows);
+                render_view(&mut writer, &state, &raw_log, view, &mut style, &status, cols, rows);
         } else {
             let _ = draw_compact_line(&status, cols);
         }
@@ -490,7 +490,7 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
             &mut state,
             &raw_log,
             &mut view,
-            &style,
+            &mut style,
             &sfx,
             &mut last_gift_rect,
         );
@@ -512,12 +512,34 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
     final_code
 }
 
+// A long transfer can show more than five batches. Refresh the appearance
+// only when starting a new plan, never on a resize or a view change.
+struct LiveStyle<'a> {
+    cfg: &'a AppConfig,
+    cycle: usize,
+    style: RenderStyle,
+}
+
+impl<'a> LiveStyle<'a> {
+    fn new(cfg: &'a AppConfig) -> Self {
+        Self { cfg, cycle: 0, style: RenderStyle::from_config(cfg) }
+    }
+
+    fn for_cycle(&mut self, cycle: usize) -> &RenderStyle {
+        if cycle != self.cycle {
+            self.style = RenderStyle::from_config(self.cfg);
+            self.cycle = cycle;
+        }
+        &self.style
+    }
+}
+
 fn finish_animation_loop(
     writer: &mut FrameWriter,
     state: &mut LiveState,
     raw_log: &Arc<Mutex<RawLog>>,
     view: &mut ViewMode,
-    style: &RenderStyle,
+    style: &mut LiveStyle,
     sfx: &SfxPlayer,
     last_gift_rect: &mut Option<(u16, u16, u16, u16)>,
 ) {
@@ -577,7 +599,7 @@ fn render_view(
     state: &LiveState,
     raw_log: &Arc<Mutex<RawLog>>,
     view: ViewMode,
-    style: &RenderStyle,
+    style: &mut LiveStyle,
     status: &str,
     cols: u16,
     rows: u16,
@@ -585,7 +607,7 @@ fn render_view(
     match view {
         ViewMode::Eshop => {
             let scene = state.to_scene();
-            let frame = render_to_ansi(&scene, cols, rows, style);
+            let frame = render_to_ansi(&scene, cols, rows, style.for_cycle(state.cycle()));
             let _ = writer.draw_eshop(&frame.lines, status, cols, rows);
             frame.gift_rect
         }

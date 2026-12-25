@@ -1,5 +1,4 @@
 use std::hash::{BuildHasher, RandomState};
-use std::f64::consts::PI;
 
 pub const RELEASE: [f64; 4] = [1.0, 116.0 / 90.0, 135.0 / 90.0, 152.0 / 90.0];
 // Exact 30 Hz timings from scene3d/data/candy_00.json, bar_00.json, group.py, and early_exit.py
@@ -202,11 +201,6 @@ pub fn candy_sway(pattern: Pattern, t: f64) -> f64 {
     }
 }
 
-/// Gentle idle sway while waiting for the next progress step or click.
-pub fn idle_sway(anim_time: f64) -> f64 {
-    (anim_time * 2.0 * PI * 0.55).sin() * 0.55
-}
-
 pub fn positions(pattern: Pattern, t: f64, width: f64, gap: f64, rail_y: f64) -> [(f64, f64); 4] {
     let cx = (width as usize / 2) as f64;
     if pattern == Pattern::SplitCenter {
@@ -268,83 +262,6 @@ pub fn positions(pattern: Pattern, t: f64, width: f64, gap: f64, rail_y: f64) ->
     out
 }
 
-/// Live-mode hook positions for a batch where `batch_p` tracks active index.
-#[allow(clippy::too_many_arguments)]
-pub fn live_positions(
-    pattern: Pattern,
-    batch_p: f64,
-    entry_u: f64,
-    exit_elapsed: f64,
-    dip: f64,
-    width: f64,
-    gap: f64,
-    rail_y: f64,
-) -> [(f64, f64); 4] {
-    let cx = (width as usize / 2) as f64;
-    if pattern == Pattern::SplitCenter {
-        let exit_u = exit_elapsed / P03_EXIT_DUR;
-        let norm = [1.5 * gap, 0.5 * gap, -0.5 * gap, -1.5 * gap];
-        let sq = norm.map(|v| v * P03_SQ_RATIO);
-        let out_off = cx + 8.0;
-        let entry = [out_off + gap, out_off, -out_off, -(out_off + gap)];
-        let exit_pos = [
-            out_off + gap + 4.0,
-            out_off + 4.0,
-            -(out_off + 4.0),
-            -(out_off + gap + 4.0),
-        ];
-        let mut out = [(0.0, 0.0); 4];
-        for j in 0..4 {
-            let dx = if exit_u > 0.0 {
-                ease_in_quad(exit_u, 0.0, 1.0, sq[j], exit_pos[j])
-            } else if entry_u < 0.36 {
-                smooth(entry_u, 0.0, 0.36, entry[j], 0.48 * norm[j])
-            } else if entry_u < 0.44 {
-                smooth(entry_u, 0.36, 0.44, 0.48 * norm[j], norm[j])
-            } else if entry_u < 0.72 {
-                norm[j]
-            } else if entry_u < 1.0 {
-                ease_out_quad(entry_u, 0.72, 1.0, norm[j], sq[j])
-            } else {
-                sq[j]
-            };
-            out[j] = (cx + dx, rail_y + dip);
-        }
-        return out;
-    }
-
-    let d = pattern.direction();
-    let off = (cx + 8.0) / gap;
-    let top = pattern == Pattern::Top;
-
-    let p = if top {
-        batch_p
-    } else if exit_elapsed > 0.0 {
-        horizontal_exit(RELEASE[3] + exit_elapsed, off)
-    } else if entry_u < 1.0 {
-        ease_out_quad(entry_u, 0.0, 1.0, -off, 0.0)
-    } else {
-        batch_p
-    };
-
-    let mut y = if top {
-        if exit_elapsed > 0.0 {
-            ease_in_quad(exit_elapsed, 0.0, EXIT_END - EXIT_START, rail_y, -14.0)
-        } else {
-            ease_out_quad(entry_u, 0.0, 1.0, -14.0, rail_y)
-        }
-    } else {
-        rail_y
-    };
-    y += dip;
-
-    let mut out = [(0.0, 0.0); 4];
-    for j in 0..4 {
-        out[j] = (cx + d * (p - j as f64) * gap, y);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_pullback_matches_demo_and_live() {
+    fn horizontal_pullback_matches_both_directions() {
         for (pattern, direction) in [(Pattern::LeftToRight, 1.0), (Pattern::RightToLeft, -1.0)] {
             for gap in [3.0, 13.0] {
                 for (t, offset) in [
@@ -390,13 +307,9 @@ mod tests {
                     (EXIT_END, 52.0),
                 ] {
                     let demo = positions(pattern, t, 89.0, gap, RAIL_Y);
-                    let live = live_positions(
-                        pattern, 3.0, 1.0, t - RELEASE[3], 0.0, 89.0, gap, RAIL_Y,
-                    );
                     for j in 0..4 {
                         let x = 44.0 + direction * ((3 - j) as f64 * gap + offset);
                         assert!((demo[j].0 - x).abs() < 1e-6);
-                        assert!((live[j].0 - x).abs() < 1e-6);
                     }
                 }
             }

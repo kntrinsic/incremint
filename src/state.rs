@@ -1,6 +1,6 @@
 use crate::motion::{
-    BATCHES, EXIT_END, EXIT_START, FALL, HANG_OFFSET, P03_EXIT_DUR, Pattern, RAIL_Y, RELEASE,
-    PatternPicker, PatternPlan, idle_sway, live_positions, positions, release_dip, release_dx,
+    BATCHES, EXIT_START, FALL, P03_EXIT_START, PERIOD, Pattern, PatternPicker, PatternPlan,
+    RAIL_Y, candy_sway, positions, release_dx, release_height_for, release_times, smooth,
 };
 use crate::sfx::SfxEvent;
 use std::collections::VecDeque;
@@ -42,8 +42,6 @@ pub struct FallingCandy {
     pub start_dx: f64,
     pub start_y: f64,
     pub elapsed: f64,
-    pub landed: bool,
-    pub rise_elapsed: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -52,10 +50,10 @@ pub struct Scene {
     pub show_rail: bool,
     pub pattern: Pattern,
     pub batch: usize,
-    pub motion: HookMotion,
+    pub batch_time: f64,
     pub hanging: [bool; 4],
     pub sway_x: f64,
-    pub falling: Vec<FallingCandy>,
+    pub falling: Option<FallingCandy>,
     pub fill_level: f64,
     pub wrap_elapsed: Option<f64>,
     pub waiting_click: bool,
@@ -66,21 +64,22 @@ pub struct Scene {
     pub failed: bool,
 }
 
-// Keep motion independent of terminal size until the renderer chooses a layout.
-#[derive(Debug, Clone, Copy)]
-pub enum HookMotion {
-    Demo { t: f64 },
-    Live { progress: f64, entry: f64, exit: f64, dip: f64 },
-}
-
 impl Scene {
     pub fn hooks(&self, width: usize, gap: f64) -> [(f64, f64); 4] {
-        match self.motion {
-            HookMotion::Demo { t } => positions(self.pattern, t, width as f64, gap, RAIL_Y),
-            HookMotion::Live { progress, entry, exit, dip } => {
-                live_positions(self.pattern, progress, entry, exit, dip, width as f64, gap, RAIL_Y)
-            }
-        }
+        positions(self.pattern, self.batch_time, width as f64, gap, RAIL_Y)
+    }
+
+    // The four falls do not overlap. Derive the visible candy from the same
+    // clock as the hooks, without retaining a history of completed batches.
+    pub fn falling_at(pattern: Pattern, batch: usize, t: f64) -> Option<FallingCandy> {
+        release_times(pattern).into_iter().enumerate().find_map(|(j, release)| {
+            let elapsed = t - release;
+            (0.0..FALL).contains(&elapsed).then(|| FallingCandy {
+                batch, j, elapsed,
+                start_dx: release_dx(pattern, j),
+                start_y: release_height_for(pattern, j),
+            })
+        })
     }
 }
 
@@ -93,26 +92,21 @@ pub struct LiveState {
     pub is_approx: bool,
     pub status_message: String,
 
+    // The liquid meter is independent of the number of animated candies.
     target_steps: usize,
-    released: usize,
-    landed: usize,
+    filled_steps: usize,
+    rise_from: f64,
+    rise_elapsed: f64,
+    highest_bytes: u64,
+    highest_pct: f64,
+    progress_pending: bool,
     last_progress_time: f64,
     pub stalled: bool,
 
-    // Batch choreography
+    picker: PatternPicker,
     patterns: PatternPlan,
-    batch: usize,
-    batch_consumed: usize,
-    batch_entry_u: f64,
-    exit_elapsed: f64,
-    batch_p: f64,
-    dip_timer: Option<f64>,
-    release_cooldown: f64,
-    slide_sfx_played: bool,
-    exit_sfx_played: bool,
-    chain_sfx_played: [bool; 4],
-
-    falling: Vec<FallingCandy>,
+    batches_started: usize,
+    batch_time: Option<f64>,
     wrap_elapsed: f64,
     waiting_elapsed: f64,
     open_elapsed: f64,
@@ -134,6 +128,7 @@ impl LiveState {
         no_final_animation: bool,
         fast_finish_max_secs: f64,
     ) -> Self {
+        let mut picker = PatternPicker::default();
         Self {
             phase: JobPhase::Connecting,
             anim_time: 0.0,
@@ -143,22 +138,18 @@ impl LiveState {
             is_approx: false,
             status_message: String::new(),
             target_steps: 0,
-            released: 0,
-            landed: 0,
+            filled_steps: 0,
+            rise_from: 0.0,
+            rise_elapsed: RISE_TIME,
+            highest_bytes: 0,
+            highest_pct: 0.0,
+            progress_pending: false,
             last_progress_time: 0.0,
             stalled: false,
-            patterns: PatternPicker::default().next_plan(),
-            batch: 0,
-            batch_consumed: 0,
-            batch_entry_u: 0.0,
-            exit_elapsed: 0.0,
-            batch_p: 0.0,
-            dip_timer: None,
-            release_cooldown: 0.0,
-            slide_sfx_played: false,
-            exit_sfx_played: false,
-            chain_sfx_played: [false; 4],
-            falling: Vec::new(),
+            patterns: picker.next_plan(),
+            picker,
+            batches_started: 0,
+            batch_time: None,
             wrap_elapsed: 0.0,
             waiting_elapsed: 0.0,
             open_elapsed: 0.0,
@@ -175,6 +166,20 @@ impl LiveState {
         self.pending_sfx.drain(..).collect()
     }
 
+    fn observe_progress(&mut self, bytes: u64, pct: f64, steps: usize) {
+        if bytes > self.highest_bytes || pct > self.highest_pct || steps > self.target_steps {
+            self.highest_bytes = self.highest_bytes.max(bytes);
+            self.highest_pct = self.highest_pct.max(pct);
+            self.target_steps = self.target_steps.max(steps);
+            self.progress_pending = true;
+            self.last_progress_time = self.anim_time;
+            self.stalled = false;
+        }
+        if self.phase == JobPhase::Connecting {
+            self.phase = JobPhase::Downloading;
+        }
+    }
+
     pub fn apply_input(&mut self, input: ProgressInput) {
         if matches!(
             self.phase,
@@ -188,45 +193,30 @@ impl LiveState {
                 self.total_bytes = Some(total);
                 self.is_approx = false;
                 if total > 0 {
-                    let frac = (done as f64 / total as f64).clamp(0.0, 1.0);
-                    self.approx_pct = Some(frac * 100.0);
-                    let t = ((20 * done as u128) / total as u128).min(TOTAL_STEPS as u128) as usize;
-                    if t > self.target_steps {
-                        self.target_steps = t;
-                        self.last_progress_time = self.anim_time;
-                        self.stalled = false;
-                    }
-                }
-                if matches!(self.phase, JobPhase::Connecting) {
-                    self.phase = JobPhase::Downloading;
+                    let pct = (done as f64 / total as f64).min(1.0) * 100.0;
+                    self.approx_pct = Some(pct);
+                    let steps = (TOTAL_STEPS as u128 * done.min(total) as u128) / total as u128;
+                    self.observe_progress(done, pct, steps as usize);
+                } else {
+                    self.observe_progress(done, 0.0, 0);
                 }
             }
             ProgressInput::Percent(pct) => {
-                let clamped = pct.clamp(0.0, 100.0);
+                if !pct.is_finite() {
+                    return;
+                }
+                let pct = pct.clamp(0.0, 100.0);
                 self.is_approx = true;
-                self.approx_pct = Some(clamped);
-                // Rounded display percentages cap at 19 until success is confirmed.
-                let t = ((clamped / 5.0).floor() as usize).min(TOTAL_STEPS - 1);
-                if t > self.target_steps {
-                    self.target_steps = t;
-                    self.last_progress_time = self.anim_time;
-                    self.stalled = false;
-                }
-                if matches!(self.phase, JobPhase::Connecting) {
-                    self.phase = JobPhase::Downloading;
-                }
+                self.approx_pct = Some(pct);
+                // Rounded percentages reserve the last step for confirmed success.
+                let steps = ((pct / 5.0) as usize).min(TOTAL_STEPS - 1);
+                self.observe_progress(0, pct, steps);
             }
             ProgressInput::Indeterminate { done } => {
                 if let Some(d) = done {
-                    if self.done_bytes.map_or(true, |prev| d > prev) {
-                        self.done_bytes = Some(d);
-                        self.last_progress_time = self.anim_time;
-                        self.stalled = false;
-                    }
+                    self.done_bytes = Some(self.done_bytes.unwrap_or(0).max(d));
                 }
-                if matches!(self.phase, JobPhase::Connecting) {
-                    self.phase = JobPhase::Downloading;
-                }
+                self.observe_progress(done.unwrap_or(0), 0.0, 0);
             }
             ProgressInput::Message(msg) => {
                 self.status_message = msg;
@@ -255,8 +245,9 @@ impl LiveState {
         self.target_steps = TOTAL_STEPS;
         self.stalled = false;
         if self.no_final_animation {
-            self.released = TOTAL_STEPS;
-            self.landed = TOTAL_STEPS;
+            self.filled_steps = TOTAL_STEPS;
+            self.rise_elapsed = RISE_TIME;
+            self.batch_time = None;
             self.phase = JobPhase::Finished;
         }
     }
@@ -351,198 +342,106 @@ impl LiveState {
             self.stalled = true;
         }
 
-        // Catch-up speed when behind or after job succeeded
-        let behind = self.target_steps.saturating_sub(self.released);
-        let speed = if self.job_succeeded || behind >= 4 {
-            3.2
-        } else {
-            1.0
-        };
-        let eff_dt = dt * speed;
-
-        // Advance active falling candies & liquid rises
-        let mut landed_now = 0;
-        for f in &mut self.falling {
-            if !f.landed {
-                f.elapsed += eff_dt;
-                if f.elapsed >= FALL {
-                    f.landed = true;
-                    f.rise_elapsed = 0.0;
-                    landed_now += 1;
-                }
-            } else if f.rise_elapsed < RISE_TIME {
-                f.rise_elapsed = (f.rise_elapsed + eff_dt).min(RISE_TIME);
+        // Only a new transfer observation can start another batch. Once
+        // started, all four drops and the exit run on the demo timeline.
+        if self.batch_time.is_none() {
+            if self.job_succeeded && self.filled_steps == TOTAL_STEPS {
+                self.begin_wrap();
+                return;
             }
-        }
-        self.landed += landed_now;
-
-        if let Some(d) = &mut self.dip_timer {
-            *d += eff_dt;
-            if *d > 0.25 {
-                self.dip_timer = None;
+            if !self.progress_pending && !self.job_succeeded {
+                return;
             }
-        }
-        if self.release_cooldown > 0.0 {
-            self.release_cooldown = (self.release_cooldown - eff_dt).max(0.0);
+            self.progress_pending = false;
+            if self.batches_started > 0 && self.batches_started % BATCHES == 0 {
+                self.patterns = self.picker.next_plan();
+            }
+            self.batches_started += 1;
+            self.batch_time = Some(0.0);
+            self.slide_sound(true);
         }
 
-        // Advance batch entry / exit / release queue
-        let pattern = self.patterns[self.batch];
-        let is_split = pattern == Pattern::SplitCenter;
-        let (slide_start, exit_end) = match pattern {
-            Pattern::LeftToRight | Pattern::RightToLeft => {
-                (EXIT_START - RELEASE[3], EXIT_END - RELEASE[3])
-            }
-            Pattern::Top => (0.0, EXIT_END - EXIT_START),
-            Pattern::SplitCenter => (0.0, P03_EXIT_DUR),
-        };
-        if self.batch_consumed == 4 {
-            self.exit_elapsed = (self.exit_elapsed + eff_dt).min(exit_end);
-            if !self.exit_sfx_played && self.exit_elapsed >= slide_start {
-                if is_split {
-                    self.pending_sfx.push_back(SfxEvent::SlideOutRight);
-                    self.pending_sfx.push_back(SfxEvent::SlideOutLeft);
-                } else {
-                    let ev = if pattern != Pattern::RightToLeft {
-                        SfxEvent::SlideOutRight
-                    } else {
-                        SfxEvent::SlideOutLeft
-                    };
-                    self.pending_sfx.push_back(ev);
-                }
-                self.exit_sfx_played = true;
-            }
-            if self.exit_elapsed >= exit_end && self.released < TOTAL_STEPS {
-                self.exit_elapsed = 0.0;
-                self.batch_entry_u = 0.0;
-                self.batch_consumed = 0;
-                self.batch_p = 0.0;
-                self.batch += 1;
-                self.slide_sfx_played = false;
-                self.exit_sfx_played = false;
-                self.chain_sfx_played = [false; 4];
-            }
-        } else if self.batch_entry_u < 1.0 {
-            if !self.slide_sfx_played {
-                if is_split {
-                    self.pending_sfx.push_back(SfxEvent::SlideInRight);
-                    self.pending_sfx.push_back(SfxEvent::SlideInLeft);
-                } else {
-                    let ev = if pattern != Pattern::RightToLeft {
-                        SfxEvent::SlideInRight
-                    } else {
-                        SfxEvent::SlideInLeft
-                    };
-                    self.pending_sfx.push_back(ev);
-                }
-                self.slide_sfx_played = true;
-            }
-            let entry_dur = if is_split { 1.13 } else { 0.37 };
-            self.batch_entry_u = (self.batch_entry_u + eff_dt / entry_dur).min(1.0);
-        } else {
-            // Smoothly slide active hook toward current consumed index (SplitCenter stays fixed)
-            if !is_split {
-                let goal_p = (self.batch_consumed as f64).min(3.0);
-                let diff = goal_p - self.batch_p;
-                if diff.abs() > 0.01 {
-                    if self.batch_consumed > 0
-                        && self.batch_consumed < 4
-                        && !self.chain_sfx_played[self.batch_consumed]
-                    {
-                        let ev = if pattern != Pattern::RightToLeft {
-                            SfxEvent::ChainRight
-                        } else {
-                            SfxEvent::ChainLeft
-                        };
-                        self.pending_sfx.push_back(ev);
-                        self.chain_sfx_played[self.batch_consumed] = true;
-                    }
-                    let step = eff_dt * 5.0;
-                    if diff.abs() <= step {
-                        self.batch_p = goal_p;
-                    } else {
-                        self.batch_p += diff.signum() * step;
-                    }
-                } else {
-                    self.batch_p = goal_p;
-                }
-            }
-
-            let aligned = is_split || (self.batch_p - self.batch_consumed as f64).abs() < 0.08;
-            if self.released < self.target_steps
-                && self.batch_consumed < 4
-                && self.release_cooldown <= 0.0
-                && aligned
-            {
-                let j = self.batch_consumed;
-                let idx = self.released;
-                self.released += 1;
-                self.batch_consumed += 1;
-                self.dip_timer = Some(0.0);
-                self.release_cooldown = if self.job_succeeded { 0.06 } else { 0.14 };
-                self.falling.push(FallingCandy {
-                    batch: self.batch,
-                    j,
-                    start_dx: release_dx(pattern, j),
-                    start_y: RAIL_Y + HANG_OFFSET + 1.0,
-                    elapsed: 0.0,
-                    landed: false,
-                    rise_elapsed: 0.0,
-                });
-                let _ = idx;
+        let prev = self.batch_time.unwrap();
+        let elapsed = if self.job_succeeded { dt * 3.2 } else { dt };
+        let t = (prev + elapsed).min(PERIOD);
+        let crossed = |at: f64| prev < at && at <= t;
+        let pattern = self.patterns[self.batch()];
+        self.rise_elapsed += elapsed;
+        for (j, release) in release_times(pattern).into_iter().enumerate() {
+            if crossed(release) {
                 self.pending_sfx.push_back(SfxEvent::Drop);
             }
+            if j < 3 && pattern != Pattern::SplitCenter && crossed(release + 0.04) {
+                self.pending_sfx.push_back(if pattern == Pattern::RightToLeft {
+                    SfxEvent::ChainLeft
+                } else {
+                    SfxEvent::ChainRight
+                });
+            }
+            let landing = release + FALL;
+            if crossed(landing) {
+                // This landing accounts for all progress observed up to now.
+                // Later updates during the exit can request the next batch.
+                self.progress_pending = false;
+                if self.target_steps > self.filled_steps {
+                    self.rise_from = self.fill_level();
+                    self.filled_steps = self.target_steps;
+                    self.rise_elapsed = t - landing;
+                }
+            }
         }
+        let exit = if pattern == Pattern::SplitCenter { P03_EXIT_START } else { EXIT_START };
+        if crossed(exit) {
+            self.slide_sound(false);
+        }
+        self.batch_time = (t < PERIOD).then_some(t);
+        if self.batch_time.is_none() && self.job_succeeded && self.filled_steps == TOTAL_STEPS {
+            self.begin_wrap();
+        }
+    }
 
-        // Keep the final hooks visible until they have slid off screen.
-        if self.job_succeeded
-            && self.landed >= TOTAL_STEPS
-            && self.exit_elapsed >= exit_end
-            && self.falling.iter().all(|f| f.landed && f.rise_elapsed >= RISE_TIME)
-        {
-            self.phase = JobPhase::Wrapping;
-            self.wrap_elapsed = 0.0;
-            self.pending_sfx.push_back(SfxEvent::Wrap);
+    fn begin_wrap(&mut self) {
+        self.phase = JobPhase::Wrapping;
+        self.wrap_elapsed = 0.0;
+        self.pending_sfx.push_back(SfxEvent::Wrap);
+    }
+
+    fn batch(&self) -> usize {
+        self.batches_started.saturating_sub(1) % BATCHES
+    }
+
+    pub fn cycle(&self) -> usize {
+        self.batches_started.saturating_sub(1) / BATCHES
+    }
+
+    fn slide_sound(&mut self, entering: bool) {
+        let pattern = self.patterns[self.batch()];
+        let (right, left) = if entering {
+            (SfxEvent::SlideInRight, SfxEvent::SlideInLeft)
+        } else {
+            (SfxEvent::SlideOutRight, SfxEvent::SlideOutLeft)
+        };
+        if pattern != Pattern::RightToLeft {
+            self.pending_sfx.push_back(right);
+        }
+        if matches!(pattern, Pattern::RightToLeft | Pattern::SplitCenter) {
+            self.pending_sfx.push_back(left);
         }
     }
 
     pub fn fill_level(&self) -> f64 {
-        let mut level = 0.0;
-        for f in &self.falling {
-            if f.landed {
-                let u = (f.rise_elapsed / RISE_TIME).clamp(0.0, 1.0);
-                level += u * u * (3.0 - 2.0 * u);
-            }
-        }
-        level.min(TOTAL_STEPS as f64)
+        smooth(self.rise_elapsed, 0.0, RISE_TIME, self.rise_from, self.filled_steps as f64)
     }
 
     pub fn to_scene(&self) -> Scene {
-        let dip = match self.dip_timer {
-            Some(dt) => {
-                // Quick dip matching release_dip peak around RELEASE[1]
-                let r = RELEASE[1];
-                release_dip((r - 0.07) + dt)
-            }
-            None => 0.0,
-        };
-        let pattern = self.patterns[self.batch];
-        let mut hanging = [false; 4];
-        for j in 0..4 {
-            hanging[j] = j >= self.batch_consumed && (self.released + (j - self.batch_consumed)) < TOTAL_STEPS;
-        }
+        let batch = self.batch();
+        let pattern = self.patterns[batch];
+        // The rail remains visible between batches. At PERIOD every hook is off screen.
+        let t = self.batch_time.unwrap_or(PERIOD);
         let show_rail = !matches!(
             self.phase,
             JobPhase::Wrapping | JobPhase::WaitingClick | JobPhase::Opening | JobPhase::Finished
         );
-        let sway_x = if matches!(pattern, Pattern::Top | Pattern::SplitCenter) {
-            0.0
-        } else if self.batch_entry_u < 1.0 {
-            let d = pattern.direction();
-            -d * 1.2 * (1.0 - self.batch_entry_u)
-        } else {
-            idle_sway(self.anim_time)
-        };
         let wrap_elapsed = if matches!(
             self.phase,
             JobPhase::Wrapping | JobPhase::WaitingClick | JobPhase::Opening | JobPhase::Finished
@@ -561,16 +460,11 @@ impl LiveState {
         Scene {
             show_rail,
             pattern,
-            batch: self.batch,
-            motion: HookMotion::Live {
-                progress: self.batch_p,
-                entry: self.batch_entry_u,
-                exit: self.exit_elapsed,
-                dip,
-            },
-            hanging,
-            sway_x,
-            falling: self.falling.clone(),
+            batch,
+            batch_time: t,
+            hanging: release_times(pattern).map(|release| t < release),
+            sway_x: candy_sway(pattern, t),
+            falling: Scene::falling_at(pattern, batch, t),
             fill_level: self.fill_level(),
             wrap_elapsed,
             waiting_click: self.phase == JobPhase::WaitingClick,
@@ -612,7 +506,7 @@ impl LiveState {
         };
         let s = format!(
             "[{} {}/20] {}{}  (Tab: view)",
-            pct_str, self.landed, phase_label, bytes_str
+            pct_str, self.filled_steps, phase_label, bytes_str
         );
         if s.chars().count() > max_cols {
             s.chars().take(max_cols).collect()
@@ -641,27 +535,136 @@ pub fn fmt_bytes(b: u64) -> String {
 mod tests {
     use super::*;
 
+    fn advance(st: &mut LiveState, frames: usize) -> Vec<SfxEvent> {
+        let mut sounds = Vec::new();
+        for _ in 0..frames {
+            st.tick(1.0 / 30.0);
+            sounds.extend(st.drain_sfx());
+        }
+        sounds
+    }
+
+    fn drops(events: &[SfxEvent]) -> usize {
+        events.iter().filter(|&&ev| ev == SfxEvent::Drop).count()
+    }
+
+    #[test]
+    fn no_motion_until_positive_progress_then_one_complete_batch() {
+        let mut st = LiveState::new(false, 0.0, false, 1.8);
+        for input in [
+            ProgressInput::Exact { done: 0, total: 100 },
+            ProgressInput::Percent(0.0),
+            ProgressInput::Indeterminate { done: None },
+            ProgressInput::Indeterminate { done: Some(0) },
+            ProgressInput::Message("connecting".into()),
+        ] {
+            st.apply_input(input);
+            assert!(advance(&mut st, 30).is_empty());
+            assert_eq!(st.to_scene().hanging, [false; 4]);
+            assert!(st.batch_time.is_none());
+        }
+        st.apply_input(ProgressInput::Percent(0.1));
+        let sounds = advance(&mut st, 120);
+        assert_eq!(drops(&sounds), 4);
+        assert!(sounds.iter().any(|ev| matches!(ev, SfxEvent::SlideOutLeft | SfxEvent::SlideOutRight)));
+        assert_eq!(st.fill_level(), 0.0);
+        assert!(st.batch_time.is_none());
+        assert!(st.stalled);
+        for pct in [0.1, 0.0, 0.1] {
+            st.apply_input(ProgressInput::Percent(pct));
+            assert!(advance(&mut st, 60).is_empty());
+        }
+        st.apply_input(ProgressInput::Percent(0.2));
+        assert!(!st.stalled);
+        assert_eq!(drops(&advance(&mut st, 120)), 4);
+    }
+
+    #[test]
+    fn liquid_only_rises_on_a_landing_and_catches_up_without_queued_batches() {
+        let mut st = LiveState::new(false, 0.0, false, 1.8);
+        st.patterns[0] = Pattern::LeftToRight;
+        st.apply_input(ProgressInput::Percent(4.99));
+        advance(&mut st, 36);
+        assert_eq!(st.fill_level(), 0.0);
+        st.apply_input(ProgressInput::Percent(5.0));
+        advance(&mut st, 5);
+        assert_eq!(st.fill_level(), 0.0);
+        advance(&mut st, 3);
+        assert!((0.0..1.0).contains(&st.fill_level()) && st.fill_level() > 0.0);
+        advance(&mut st, 6);
+        assert_eq!(st.fill_level(), 1.0);
+        st.apply_input(ProgressInput::Percent(42.0));
+        assert_eq!(st.fill_level(), 1.0);
+        advance(&mut st, 70);
+        assert_eq!(st.fill_level(), 8.0);
+        assert_eq!(st.batches_started, 1);
+        assert!(st.batch_time.is_none());
+    }
+
+    #[test]
+    fn unknown_total_can_run_more_than_twenty_drops_without_filling() {
+        let mut st = LiveState::new(false, 0.0, false, 1.8);
+        let mut entries = Vec::new();
+        for frame in 1..=600 {
+            st.apply_input(ProgressInput::Indeterminate { done: Some(frame) });
+            for ev in advance(&mut st, 1) {
+                if matches!(ev, SfxEvent::SlideInLeft | SfxEvent::SlideInRight)
+                    && st.to_scene().pattern != Pattern::SplitCenter
+                    && st.to_scene().pattern != Pattern::Top
+                {
+                    entries.push(ev);
+                }
+            }
+            assert_eq!(st.fill_level(), 0.0);
+            assert!(!st.stalled);
+        }
+        assert!(st.cycle() >= 1);
+        assert!(entries.windows(2).all(|w| w[0] != w[1]));
+        advance(&mut st, 120);
+        st.apply_input(ProgressInput::Indeterminate { done: Some(600) });
+        assert!(advance(&mut st, 120).is_empty());
+        st.mark_succeeded();
+        assert_eq!(drops(&advance(&mut st, 120)), 4);
+        assert_eq!(st.fill_level(), 20.0);
+        assert!(st.is_done());
+    }
+
+    #[test]
+    fn progress_after_the_last_landing_gets_a_fresh_batch() {
+        let mut st = LiveState::new(false, 0.0, false, 1.8);
+        st.apply_input(ProgressInput::Exact { done: 1, total: 100 });
+        assert_eq!(drops(&advance(&mut st, 69)), 4);
+        st.apply_input(ProgressInput::Exact { done: 15, total: 100 });
+        advance(&mut st, 30);
+        assert_eq!(st.fill_level(), 0.0);
+        assert_eq!(drops(&advance(&mut st, 110)), 4);
+        assert_eq!(st.fill_level(), 3.0);
+        assert!(st.batch_time.is_none());
+    }
+
     #[test]
     fn live_patterns_control_hooks_drops_and_sound_independent_of_batch_index() {
         use Pattern::*;
         let mut st = LiveState::new(false, 0.0, false, 1.8);
         st.patterns = [LeftToRight, Top, RightToLeft, SplitCenter, SplitCenter];
-        st.mark_succeeded();
         let mut entries = Vec::new();
-        for _ in 0..300 {
+        let mut falls = [0; BATCHES];
+        for frame in 1..=480 {
+            st.apply_input(ProgressInput::Exact { done: frame, total: 500 });
             st.tick(1.0 / 30.0);
             let scene = st.to_scene();
             assert_eq!(scene.pattern, st.patterns[scene.batch]);
+            if let Some(f) = scene.falling {
+                assert_eq!(f.start_dx != 0.0, f.batch >= 3);
+                falls[f.batch] |= 1 << f.j;
+            }
             for ev in st.drain_sfx() {
                 if matches!(ev, SfxEvent::SlideInRight | SfxEvent::SlideInLeft) {
                     entries.push(ev);
                     if scene.batch == 2 {
-                        assert!(scene.hooks(89, 13.0)[0].0 > 44.0);
+                        assert!(st.to_scene().hooks(89, 13.0)[0].0 > 44.0);
                     }
                 }
-            }
-            if st.is_done() {
-                break;
             }
         }
         use SfxEvent::{SlideInLeft, SlideInRight};
@@ -669,11 +672,7 @@ mod tests {
             SlideInRight, SlideInRight, SlideInLeft,
             SlideInRight, SlideInLeft, SlideInRight, SlideInLeft,
         ]);
-        assert_eq!(st.landed, TOTAL_STEPS);
-        assert!(st.is_done());
-        for f in &st.falling {
-            assert_eq!(f.start_dx != 0.0, f.batch >= 3);
-        }
+        assert_eq!(falls, [15; BATCHES]);
     }
 
     #[test]
@@ -687,26 +686,26 @@ mod tests {
         for _ in 0..200 {
             st.tick(1.0 / 30.0);
         }
-        assert_eq!(st.landed, 10);
+        assert_eq!(st.filled_steps, 10);
         assert_eq!(st.phase, JobPhase::Downloading);
         st.mark_succeeded();
         for _ in 0..300 {
             st.tick(1.0 / 30.0);
         }
-        assert_eq!(st.landed, 20);
+        assert_eq!(st.filled_steps, 20);
         assert_eq!(st.phase, JobPhase::Finished);
     }
 
     #[test]
     fn final_batch_pulls_back_before_slide_and_wrap() {
         let mut st = LiveState::new(false, 0.0, false, 1.8);
-        st.patterns[BATCHES - 1] = Pattern::LeftToRight;
+        st.patterns[0] = Pattern::LeftToRight;
         st.mark_succeeded();
         let mut saw_pullback = false;
         let mut saw_slide = false;
         for _ in 0..300 {
             st.tick(1.0 / 30.0);
-            if st.released < TOTAL_STEPS {
+            if st.batch_time.is_some_and(|t| t < crate::motion::RELEASE[3]) {
                 continue;
             }
             let x = st.to_scene().hooks(89, 13.0)[3].0;
@@ -715,12 +714,12 @@ mod tests {
                 assert!(x > 89.0);
                 return;
             }
-            if x < 43.0 && !st.exit_sfx_played {
-                assert_eq!(st.landed, TOTAL_STEPS);
+            if x < 43.0 && st.batch_time.unwrap() < EXIT_START {
+                assert_eq!(st.filled_steps, TOTAL_STEPS);
                 saw_pullback = true;
             }
             if x > 44.0 {
-                assert!(st.exit_sfx_played);
+                assert!(st.batch_time.unwrap() >= EXIT_START);
                 saw_slide = true;
             }
         }
@@ -735,7 +734,7 @@ mod tests {
         for _ in 0..400 {
             st.tick(1.0 / 30.0);
         }
-        assert_eq!(st.landed, 19);
+        assert_eq!(st.filled_steps, 19);
         assert_ne!(st.phase, JobPhase::Wrapping);
     }
 
