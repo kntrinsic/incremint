@@ -9,6 +9,7 @@ description = "3DS eShop-style candy crane download progress wrapper"
 crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+unicode-width = { version = "0.2", default-features = false }
 rodio = { version = "0.19", default-features = false, features = ["wav"] }
 
 [profile.release]

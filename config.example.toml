@@ -27,6 +27,10 @@ no_final_animation = false
 # 高速完了時の最大キャッチアップ＋梱包秒数
 fast_finish_max_secs = 1.8
 
+[mini]
+# 各候補は端末で1セル幅の1文字。1種類だけでも指定できます。
+shapes = ["■", "◆", "▲", "●", "★", "▼"]
+
 [audio]
 enabled = false
 # 0.0 〜 1.0

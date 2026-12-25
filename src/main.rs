@@ -106,9 +106,7 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
             prev_batch = usize::MAX;
             wrap_fired = false;
             complete_fired = false;
-            if cfg.rainbow {
-                style = RenderStyle::from_config(cfg);
-            }
+            style = RenderStyle::from_config(cfg);
         }
         let fill_dur = PERIOD * patterns.len() as f64;
         if phase_t < fill_dur {

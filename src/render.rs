@@ -242,9 +242,19 @@ fn candy_sdf(shape: usize, nx: f64, ny: f64) -> f64 {
     }
 }
 
-// One color and one lazily built sprite per candy, shared by all frames and sizes.
+// Reuse the same draw across sizes, even when the two shape sets differ in length.
+fn batch_shapes(roll: u64, draws: [u64; 4]) -> [u64; 4] {
+    if roll % 10 == 0 {
+        draws
+    } else {
+        [draws[0]; 4]
+    }
+}
+
+// One appearance per candy, shared by all frames and sizes.
 struct Candy {
     shape: usize,
+    glyph: char,
     ramp: Ramp,
     bright: ColorKey,
     sprite: OnceLock<Vec<SpritePx>>,
@@ -272,10 +282,8 @@ pub struct RenderStyle {
 
 impl RenderStyle {
     pub fn from_config(cfg: &AppConfig) -> Self {
-        Self {
-            align: cfg.align,
-            ..Self::new(cfg.theme, cfg.size_mode, cfg.rainbow)
-        }
+        let seed = cfg.rainbow.then(|| RandomState::new().hash_one(()));
+        Self::from_color_seed(cfg, seed)
     }
 
     fn left_padding(&self, cols: u16, width: usize) -> u16 {
@@ -288,24 +296,38 @@ impl RenderStyle {
         }
     }
 
-    pub fn new(theme: Theme, size_mode: SizeMode, rainbow: bool) -> Self {
-        let seed = rainbow.then(|| RandomState::new().hash_one(()));
-        Self::from_seed(theme, size_mode, seed)
+    #[cfg(test)]
+    fn new(theme: Theme, size_mode: SizeMode, rainbow: bool) -> Self {
+        Self::from_config(&AppConfig { theme, size_mode, rainbow, ..AppConfig::default() })
     }
 
-    fn from_seed(theme: Theme, size_mode: SizeMode, seed: Option<u64>) -> Self {
+    fn from_color_seed(cfg: &AppConfig, seed: Option<u64>) -> Self {
+        let theme = cfg.theme;
         let original = mini_palette(theme).candies;
+        let random = RandomState::new();
+        let shapes: [_; TOTAL_STEPS / 4] = std::array::from_fn(|batch| {
+            let roll = random.hash_one(batch);
+            let draws = std::array::from_fn(|j| random.hash_one((batch, j)));
+            batch_shapes(roll, draws)
+        });
         let candies = std::array::from_fn(|i| {
             let (batch, j) = (i / 4, i % 4);
+            let draw = shapes[batch][j] as usize;
             let (ramp, bright) = if let Some(seed) = seed {
                 rainbow_color(theme, seed, i)
             } else {
                 let p = (batch * 2 + j) % COLORS.len();
                 (COLORS[p], original[p])
             };
-            Candy { shape: (batch + j) % 5, ramp, bright, sprite: OnceLock::new() }
+            Candy {
+                shape: draw % 5,
+                glyph: cfg.mini_shapes[draw % cfg.mini_shapes.len()],
+                ramp,
+                bright,
+                sprite: OnceLock::new(),
+            }
         });
-        Self { theme, size_mode, align: Align::Left, candies }
+        Self { theme, size_mode: cfg.size_mode, align: cfg.align, candies }
     }
 
     fn candy(&self, batch: usize, j: usize) -> &Candy {
@@ -1464,7 +1486,6 @@ fn mini_confetti_burst(
 }
 
 fn render_mini_to_ansi(scene: &Scene, term_cols: u16, style: &RenderStyle) -> RenderedFrame {
-    const SHAPES: [char; 8] = ['■', '◆', '▲', '●', '★', '▼', '◎', '◈'];
     const FILL_BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     const HEIGHT: usize = 5;
     const INNER_W: usize = 3;
@@ -1516,8 +1537,9 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, style: &RenderStyle) -> Re
             if mx < 0 || mx >= width as i32 {
                 continue;
             }
-            let glyph = SHAPES[(scene.batch * 4 + j) % SHAPES.len()];
-            let fg = style.candy(scene.batch, j).bright;
+            let candy = style.candy(scene.batch, j);
+            let glyph = candy.glyph;
+            let fg = candy.bright;
             if is_top {
                 if hy < -7.5 {
                     continue;
@@ -1640,9 +1662,8 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, style: &RenderStyle) -> Re
                 } else {
                     mid_i
                 };
-                let glyph = SHAPES[(f.batch * 4 + f.j) % SHAPES.len()];
-                let fg = style.candy(f.batch, f.j).bright;
-                put(&mut grid, fx, fy, glyph, Some(fg), None);
+                let candy = style.candy(f.batch, f.j);
+                put(&mut grid, fx, fy, candy.glyph, Some(candy.bright), None);
             }
         }
     }
@@ -1810,7 +1831,7 @@ mod tests {
                     let rail = lines[0].matches('─').count();
                     assert_eq!(rail, ((cols as usize - 2) | 1).min(39));
                     assert!(!lines[0].contains('●'));
-                    assert!(!lines[1].contains(['■', '◆', '▲', '●']));
+                    assert!(!lines[1].contains(crate::config::DEFAULT_MINI_SHAPES));
                 };
                 let mut entry = demo_scene(0.0, &plan);
                 let mut exit = demo_scene(PERIOD - 0.01, &plan);
@@ -1863,13 +1884,12 @@ mod tests {
     fn alignment_moves_art_and_click_target_together() {
         let scene = demo_scene(0.8, &PATTERNS);
         for (size_mode, width) in [(SizeMode::Mini, 39), (SizeMode::Full, 89)] {
-            let mut cfg = AppConfig { size_mode, ..AppConfig::default() };
-            let left = render_to_ansi(&scene, 120, 25, &RenderStyle::from_config(&cfg));
+            let mut style = RenderStyle::new(Theme::TrueColor, size_mode, false);
+            let left = render_to_ansi(&scene, 120, 25, &style);
             let (x0, x1, y0, y1) = left.gift_rect.unwrap();
             assert_eq!(x0 + x1, width - 1);
             for (align, shift) in [(Align::Center, (120 - width) / 2), (Align::Right, 119 - width)] {
-                cfg.align = align;
-                let style = RenderStyle::from_config(&cfg);
+                style.align = align;
                 let frame = render_to_ansi(&scene, 120, 25, &style);
                 let pad = " ".repeat(shift as usize);
                 for (actual, original) in frame.lines.iter().zip(&left.lines) {
@@ -1899,13 +1919,39 @@ mod tests {
     }
 
     #[test]
+    fn one_in_ten_slots_draws_each_candy_independently() {
+        let draws = [7, 4, 4, 1];
+        let results = (0..10).map(|roll| batch_shapes(roll, draws)).collect::<Vec<_>>();
+        assert_eq!(results.iter().filter(|&&v| v == [7; 4]).count(), 9);
+        assert_eq!(results.iter().filter(|&&v| v == draws).count(), 1);
+    }
+
+    #[test]
+    fn custom_mini_shapes_survive_release_and_resize() {
+        for rainbow in [false, true] {
+            let cfg = AppConfig { mini_shapes: vec!['@'], rainbow, ..AppConfig::default() };
+            let style = RenderStyle::from_config(&cfg);
+            assert!(style.candies.iter().all(|c| c.glyph == '@' && c.shape < 5));
+            for t in [0.85, 1.08] {
+                let scene = demo_scene(t, &PATTERNS);
+                let mini = render_to_ansi(&scene, 80, 10, &style);
+                assert_eq!(mini.lines.iter().map(|l| l.matches('@').count()).sum::<usize>(), 4);
+                let full = render_to_ansi(&scene, 80, 25, &style);
+                assert!(!full.lines.iter().any(|l| l.contains('@')));
+                assert_eq!(mini.lines, render_to_ansi(&scene, 80, 10, &style).lines);
+            }
+        }
+    }
+
+    #[test]
     fn rainbow_keeps_bright_distinct_hues() {
         let (red, _) = rainbow_color(Theme::TrueColor, 0, 0);
         assert_eq!(red, ([202.0, 3.0, 3.0], [255.0, 31.0, 31.0]));
         for theme in [Theme::TrueColor, Theme::Ansi256, Theme::Ansi16] {
             for start in 0..360 {
                 let seed = if theme == Theme::TrueColor { start << 55 } else { start };
-                let style = RenderStyle::from_seed(theme, SizeMode::Auto, Some(seed));
+                let cfg = AppConfig { theme, ..AppConfig::default() };
+                let style = RenderStyle::from_color_seed(&cfg, Some(seed));
                 let mut seen = Vec::new();
                 for (i, candy) in style.candies.iter().enumerate() {
                     let (shadow, light) = candy.ramp;
@@ -1929,7 +1975,8 @@ mod tests {
 
     #[test]
     fn rainbow_follows_candy_through_release_and_resize() {
-        let style = RenderStyle::from_seed(Theme::Ansi16, SizeMode::Auto, Some(4));
+        let cfg = AppConfig { theme: Theme::Ansi16, ..AppConfig::default() };
+        let style = RenderStyle::from_color_seed(&cfg, Some(4));
         for batch in 0..5 {
             let release = PERIOD * batch as f64 + release_times(PATTERNS[batch])[0];
             let (dark, bright) = style.candy(batch, 0).ansi_pair();

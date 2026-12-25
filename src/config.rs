@@ -2,6 +2,9 @@ use serde::Deserialize;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use unicode_width::UnicodeWidthChar;
+
+pub const DEFAULT_MINI_SHAPES: &[char] = &['■', '◆', '▲', '●', '★', '▼'];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,6 +94,7 @@ pub struct AppConfig {
     pub rainbow: bool,
     pub size_mode: SizeMode,
     pub align: Align,
+    pub mini_shapes: Vec<char>,
     pub initial_view: ViewMode,
     pub click_to_open: bool,
     pub auto_open_seconds: f64,
@@ -109,6 +113,7 @@ impl Default for AppConfig {
             rainbow: false,
             size_mode: SizeMode::Auto,
             align: Align::Left,
+            mini_shapes: DEFAULT_MINI_SHAPES.to_vec(),
             initial_view: ViewMode::Eshop,
             click_to_open: true,
             auto_open_seconds: 0.0,
@@ -124,7 +129,33 @@ impl Default for AppConfig {
 #[derive(Debug, Default, Deserialize)]
 struct FileConfig {
     ui: Option<UiFileConfig>,
+    mini: Option<MiniFileConfig>,
     audio: Option<AudioFileConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MiniFileConfig {
+    shapes: Option<Vec<String>>,
+}
+
+fn parse_mini_shapes(values: Vec<String>) -> Result<Vec<char>, String> {
+    let mut shapes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (i, value) in values.into_iter().enumerate() {
+        let mut chars = value.chars();
+        let ch = chars.next().filter(|c| {
+            chars.next().is_none() && !c.is_whitespace() && c.width() == Some(1)
+        }).ok_or_else(|| format!(
+            "mini.shapes[{i}] must be a single non-space character one terminal cell wide"
+        ))?;
+        if seen.insert(ch) {
+            shapes.push(ch);
+        }
+    }
+    if shapes.is_empty() {
+        return Err("mini.shapes must contain at least one character".into());
+    }
+    Ok(shapes)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -200,7 +231,10 @@ fn load_file_config(explicit: Option<&Path>) -> Result<Option<FileConfig>, Strin
     Ok(Some(parsed))
 }
 
-fn apply_file_config(cfg: &mut AppConfig, fc: FileConfig) {
+fn apply_file_config(cfg: &mut AppConfig, fc: FileConfig) -> Result<(), String> {
+    if let Some(shapes) = fc.mini.and_then(|mini| mini.shapes) {
+        cfg.mini_shapes = parse_mini_shapes(shapes)?;
+    }
     if let Some(ui) = fc.ui {
         if let Some(v) = ui.mode {
             cfg.ui_mode = v;
@@ -246,6 +280,7 @@ fn apply_file_config(cfg: &mut AppConfig, fc: FileConfig) {
             }
         }
     }
+    Ok(())
 }
 
 pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
@@ -443,7 +478,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
 
     let mut cfg = AppConfig::default();
     if let Some(fc) = load_file_config(explicit_config.as_deref())? {
-        apply_file_config(&mut cfg, fc);
+        apply_file_config(&mut cfg, fc)?;
     }
     if let Some(v) = ui_mode {
         cfg.ui_mode = v;
@@ -589,6 +624,20 @@ mod tests {
     }
 
     #[test]
+    fn mini_shapes_are_nonempty_unique_single_cell_characters() {
+        assert_eq!(parse_mini_shapes(s(&["●", "+", "●"])).unwrap(), ['●', '+']);
+        assert_eq!(parse_mini_shapes(s(&["*"])).unwrap(), ['*']);
+        assert!(parse_mini_shapes(vec![]).is_err());
+        for value in ["", "ab", " ", "\n", "\x1b", "\u{0301}", "字", "🍬"] {
+            assert!(parse_mini_shapes(s(&[value])).is_err(), "{value:?}");
+        }
+        let example: FileConfig = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        let mut cfg = AppConfig::default();
+        apply_file_config(&mut cfg, example).unwrap();
+        assert_eq!(cfg.mini_shapes, DEFAULT_MINI_SHAPES);
+    }
+
+    #[test]
     fn parse_toml_config() {
         let fc: FileConfig = toml::from_str(
             r#"
@@ -600,6 +649,9 @@ align = "right"
 click_to_open = false
 auto_open_seconds = 2.5
 
+[mini]
+shapes = ["a", "b", "c"]
+
 [audio]
 enabled = true
 volume = 0.5
@@ -608,7 +660,8 @@ sfx_dir = "sfx"
         )
         .unwrap();
         let mut cfg = AppConfig::default();
-        apply_file_config(&mut cfg, fc);
+        apply_file_config(&mut cfg, fc).unwrap();
+        assert_eq!(cfg.mini_shapes, ['a', 'b', 'c']);
         assert_eq!(cfg.theme, Theme::Ansi16);
         assert!(cfg.rainbow);
         assert_eq!(cfg.size_mode, SizeMode::Mini);
