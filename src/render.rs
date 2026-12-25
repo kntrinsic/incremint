@@ -729,6 +729,7 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
     const GIFT_TOP_ANSI: u8 = 15;
     const GIFT_BOT_ANSI: u8 = 11;
     const RIBBON_ANSI: u8 = 1;
+    const RIBBON_HIGHLIGHT_ANSI: u8 = 9;
     const BOW_MAIN_ANSI: u8 = 9;
     const BOW_SHADOW_ANSI: u8 = 1;
 
@@ -847,55 +848,50 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
         let split_dy = -open * 3.0;
         let v_prog = smoothstep(0.0, 0.28, finish);
         let h_prog = smoothstep(0.05, 0.30, finish);
-        let bow_show = finish >= 0.12;
+        // At GIFT_CY=35, each pair starts on an odd local row (-7, -5, ...).
+        // . keeps the layer below, # catches light, r marks a fold or shadow.
+        const BOW: [&[u8; 15]; 14] = [
+            b".##.........##.",
+            b".###.......##r.",
+            b"####r.....####r",
+            b"#..##r...##r..r",
+            b"#...#rrrrr#...r",
+            b"##rrr###rrrrr#r",
+            b"r###r###rr###rr",
+            b"rrrrr##rrrrrrrr",
+            b"...##rrrrr#r...",
+            b"..##rr...r##r..",
+            b".##rr.....r##r.",
+            b"###r.......r##r",
+            b"#.rr.......r.rr",
+            b"..r.........r..",
+        ];
         if open < 0.90 {
+            // Move the entire sprite together during the idle bob.
+            let center_y = GIFT_CY + box_offset_y.round();
             for y in 0..BASE_HEIGHT {
-                let ly = y as f64 - (GIFT_CY + box_offset_y);
+                let ly = y as f64 - center_y;
                 for x in x_start..=x_end {
                     let lx = x as f64 - mid_f;
                     if sd_rounded_box(lx, ly, GIFT_HALF_W, GIFT_HALF_H, GIFT_RADIUS) <= 0.0 {
-                        let mut c = if ly < 0.0 {
-                            GIFT_TOP_ANSI
-                        } else {
-                            GIFT_BOT_ANSI
-                        };
                         let ax = lx.abs();
-                        if ax <= 1.0 && (8.0 - ly) <= 17.0 * v_prog {
-                            c = RIBBON_ANSI;
+                        let mut c = if lx >= 7.0 || ly >= 5.0 {
+                            GIFT_BOT_ANSI
+                        } else {
+                            GIFT_TOP_ANSI
+                        };
+                        if ax <= 1.0 && 8.0 - ly <= 17.0 * v_prog {
+                            c = if lx < 0.0 { RIBBON_HIGHLIGHT_ANSI } else { RIBBON_ANSI };
                         }
-                        if ly.abs() <= 1.0 && (8.0 - ax) <= 9.0 * h_prog {
-                            c = RIBBON_ANSI;
+                        if (-1.0..=0.0).contains(&ly) && 8.0 - ax <= 9.0 * h_prog {
+                            c = if ly < 0.0 { RIBBON_HIGHLIGHT_ANSI } else { RIBBON_ANSI };
                         }
-                        if bow_show {
-                            if ly > 1.0 && ly < 7.2 {
-                                let tail = (ax - (ly * 0.83 + 1.12)).abs() - 1.96;
-                                if tail.max((ax - 5.7).min(ly - 5.1)) <= 0.0 {
-                                    c = BOW_MAIN_ANSI;
-                                }
-                            }
-                            let u = (ax - 4.1) / 3.85;
-                            let h = (1.0 - u * u).max(0.0).sqrt();
-                            let top_b = -0.65 - 3.1 * h - 1.15 * u;
-                            let bot_b = 0.25 + 1.05 * h - 0.3 * u;
-                            if u.abs() < 1.02 && ly >= top_b && ly <= bot_b {
-                                let in_crease = ly > -1.04 * h - 0.26 * u && ly < bot_b - 0.85;
-                                c = if in_crease {
-                                    BOW_SHADOW_ANSI
-                                } else {
-                                    BOW_MAIN_ANSI
-                                };
-                            }
-                            let knot = sd_rounded_box(ax, ly + 0.1, 1.55, 1.85, 0.72);
-                            if knot < 0.95 {
-                                c = BOW_SHADOW_ANSI;
-                            }
-                            if knot < 0.0 {
-                                c = if lx + ly >= 1.0 {
-                                    BOW_SHADOW_ANSI
-                                } else {
-                                    BOW_MAIN_ANSI
-                                };
-                            }
+                        if finish >= 0.12 && ax <= 7.0 && (-7.0..=6.0).contains(&ly) {
+                            c = match BOW[(ly + 7.0) as usize][(lx + 7.0) as usize] {
+                                b'#' => BOW_MAIN_ANSI,
+                                b'r' => BOW_SHADOW_ANSI,
+                                _ => c,
+                            };
                         }
                         let tx = if open > 0.01 {
                             let side = if lx < 0.0 { -1.0 } else { 1.0 };
