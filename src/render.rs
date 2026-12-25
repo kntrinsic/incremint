@@ -890,7 +890,11 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
                                 c = BOW_SHADOW_ANSI;
                             }
                             if knot < 0.0 {
-                                c = BOW_MAIN_ANSI;
+                                c = if lx + ly >= 1.0 {
+                                    BOW_SHADOW_ANSI
+                                } else {
+                                    BOW_MAIN_ANSI
+                                };
                             }
                         }
                         let tx = if open > 0.01 {
