@@ -1,11 +1,11 @@
 use crate::motion::{
-    EXIT_END, EXIT_START, FALL, HANG_OFFSET, P03_EXIT_DUR, Pattern, RAIL_Y, RELEASE,
-    idle_sway, live_positions, release_dip, release_dx,
+    BATCHES, EXIT_END, EXIT_START, FALL, HANG_OFFSET, P03_EXIT_DUR, Pattern, RAIL_Y, RELEASE,
+    PatternPicker, PatternPlan, idle_sway, live_positions, release_dip, release_dx,
 };
 use crate::sfx::SfxEvent;
 use std::collections::VecDeque;
 
-pub const TOTAL_STEPS: usize = 20;
+pub const TOTAL_STEPS: usize = BATCHES * 4;
 pub const RISE_TIME: f64 = 0.20;
 pub const WRAP_DURATION: f64 = 4.5;
 pub const OPEN_DURATION: f64 = 0.90;
@@ -50,6 +50,7 @@ pub struct FallingCandy {
 #[allow(dead_code)]
 pub struct Scene {
     pub show_rail: bool,
+    pub pattern: Pattern,
     pub batch: usize,
     pub hooks: [(f64, f64); 4],
     pub hanging: [bool; 4],
@@ -81,6 +82,7 @@ pub struct LiveState {
     pub stalled: bool,
 
     // Batch choreography
+    patterns: PatternPlan,
     batch: usize,
     batch_consumed: usize,
     batch_entry_u: f64,
@@ -127,6 +129,7 @@ impl LiveState {
             landed: 0,
             last_progress_time: 0.0,
             stalled: false,
+            patterns: PatternPicker::default().next_plan(),
             batch: 0,
             batch_consumed: 0,
             batch_entry_u: 0.0,
@@ -366,7 +369,7 @@ impl LiveState {
         }
 
         // Advance batch entry / exit / release queue
-        let pattern = Pattern::for_batch(self.batch);
+        let pattern = self.patterns[self.batch];
         let is_split = pattern == Pattern::SplitCenter;
         let (slide_start, exit_end) = match pattern {
             Pattern::LeftToRight | Pattern::RightToLeft => {
@@ -382,7 +385,7 @@ impl LiveState {
                     self.pending_sfx.push_back(SfxEvent::SlideOutRight);
                     self.pending_sfx.push_back(SfxEvent::SlideOutLeft);
                 } else {
-                    let ev = if self.batch % 2 == 0 {
+                    let ev = if pattern != Pattern::RightToLeft {
                         SfxEvent::SlideOutRight
                     } else {
                         SfxEvent::SlideOutLeft
@@ -396,7 +399,7 @@ impl LiveState {
                 self.batch_entry_u = 0.0;
                 self.batch_consumed = 0;
                 self.batch_p = 0.0;
-                self.batch = (self.batch + 1) % 5;
+                self.batch += 1;
                 self.slide_sfx_played = false;
                 self.exit_sfx_played = false;
                 self.chain_sfx_played = [false; 4];
@@ -407,7 +410,7 @@ impl LiveState {
                     self.pending_sfx.push_back(SfxEvent::SlideInRight);
                     self.pending_sfx.push_back(SfxEvent::SlideInLeft);
                 } else {
-                    let ev = if self.batch % 2 == 0 {
+                    let ev = if pattern != Pattern::RightToLeft {
                         SfxEvent::SlideInRight
                     } else {
                         SfxEvent::SlideInLeft
@@ -428,7 +431,7 @@ impl LiveState {
                         && self.batch_consumed < 4
                         && !self.chain_sfx_played[self.batch_consumed]
                     {
-                        let ev = if self.batch % 2 == 0 {
+                        let ev = if pattern != Pattern::RightToLeft {
                             SfxEvent::ChainRight
                         } else {
                             SfxEvent::ChainLeft
@@ -462,7 +465,7 @@ impl LiveState {
                 self.falling.push(FallingCandy {
                     batch: self.batch,
                     j,
-                    start_dx: release_dx(self.batch, j),
+                    start_dx: release_dx(pattern, j),
                     start_y: RAIL_Y + HANG_OFFSET + 1.0,
                     elapsed: 0.0,
                     landed: false,
@@ -505,8 +508,9 @@ impl LiveState {
             }
             None => 0.0,
         };
+        let pattern = self.patterns[self.batch];
         let hooks = live_positions(
-            self.batch,
+            pattern,
             self.batch_p,
             self.batch_entry_u,
             self.exit_elapsed,
@@ -523,10 +527,10 @@ impl LiveState {
             self.phase,
             JobPhase::Wrapping | JobPhase::WaitingClick | JobPhase::Opening | JobPhase::Finished
         );
-        let sway_x = if matches!(Pattern::for_batch(self.batch), Pattern::Top | Pattern::SplitCenter) {
+        let sway_x = if matches!(pattern, Pattern::Top | Pattern::SplitCenter) {
             0.0
         } else if self.batch_entry_u < 1.0 {
-            let d = if self.batch % 2 == 0 { 1.0 } else { -1.0 };
+            let d = pattern.direction();
             -d * 1.2 * (1.0 - self.batch_entry_u)
         } else {
             idle_sway(self.anim_time)
@@ -548,6 +552,7 @@ impl LiveState {
         };
         Scene {
             show_rail,
+            pattern,
             batch: self.batch,
             hooks,
             hanging,
@@ -624,6 +629,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_patterns_control_hooks_drops_and_sound_independent_of_batch_index() {
+        use Pattern::*;
+        let mut st = LiveState::new(false, 0.0, false, 1.8);
+        st.patterns = [LeftToRight, Top, RightToLeft, SplitCenter, SplitCenter];
+        st.mark_succeeded();
+        let mut entries = Vec::new();
+        for _ in 0..300 {
+            st.tick(1.0 / 30.0);
+            let scene = st.to_scene(89, 13.0);
+            assert_eq!(scene.pattern, st.patterns[scene.batch]);
+            for ev in st.drain_sfx() {
+                if matches!(ev, SfxEvent::SlideInRight | SfxEvent::SlideInLeft) {
+                    entries.push(ev);
+                    if scene.batch == 2 {
+                        assert!(scene.hooks[0].0 > 44.0);
+                    }
+                }
+            }
+            if st.is_done() {
+                break;
+            }
+        }
+        use SfxEvent::{SlideInLeft, SlideInRight};
+        assert_eq!(entries, [
+            SlideInRight, SlideInRight, SlideInLeft,
+            SlideInRight, SlideInLeft, SlideInRight, SlideInLeft,
+        ]);
+        assert_eq!(st.landed, TOTAL_STEPS);
+        assert!(st.is_done());
+        for f in &st.falling {
+            assert_eq!(f.start_dx != 0.0, f.batch >= 3);
+        }
+    }
+
+    #[test]
     fn exact_progress_drops_and_wraps_on_success() {
         let mut st = LiveState::new(false, 0.0, false, 1.8);
         st.apply_input(ProgressInput::Exact {
@@ -647,6 +687,7 @@ mod tests {
     #[test]
     fn final_batch_pulls_back_before_slide_and_wrap() {
         let mut st = LiveState::new(false, 0.0, false, 1.8);
+        st.patterns[BATCHES - 1] = Pattern::LeftToRight;
         st.mark_succeeded();
         let mut saw_pullback = false;
         let mut saw_slide = false;

@@ -8,7 +8,7 @@ mod terminal;
 
 use adapters::{RawLog, detect_adapter, pipe, prepare_args, read_stderr_loop};
 use config::{AppConfig, CommandKind, UiMode, ViewMode, parse_cli, usage_text};
-use motion::{PERIOD, Pattern, release_times};
+use motion::{EXIT_START, P03_EXIT_START, PERIOD, Pattern, PatternPicker, release_times};
 use render::{RenderStyle, demo_scene, gap_for_width, render_to_ansi};
 use sfx::{SfxEvent, SfxPlayer};
 use state::{JobPhase, LiveState, ProgressInput};
@@ -76,6 +76,8 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
 
     let mut writer = FrameWriter::new();
     let mut style = RenderStyle::new(cfg.theme, cfg.size_mode, cfg.rainbow);
+    let mut picker = PatternPicker::default();
+    let mut patterns = picker.next_plan();
     let mut cycle = 0;
     let start = Instant::now();
     let mut next_frame = Instant::now();
@@ -98,30 +100,33 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
         };
 
         let current_cycle = (elapsed / duration) as u64;
-        if loop_mode && cfg.rainbow && cycle != current_cycle {
+        if loop_mode && cycle != current_cycle {
             cycle = current_cycle;
-            style = RenderStyle::new(cfg.theme, cfg.size_mode, true);
+            patterns = picker.next_plan();
+            prev_batch = usize::MAX;
+            wrap_fired = false;
+            complete_fired = false;
+            if cfg.rainbow {
+                style = RenderStyle::new(cfg.theme, cfg.size_mode, true);
+            }
         }
-        let fill_dur = PERIOD * 5.0;
+        let fill_dur = PERIOD * patterns.len() as f64;
         if phase_t < fill_dur {
-            let batch = ((phase_t / PERIOD) as usize).min(4);
+            let batch = ((phase_t / PERIOD) as usize).min(patterns.len() - 1);
             let bt = phase_t - batch as f64 * PERIOD;
-            let rels = release_times(batch);
-            let is_split = Pattern::for_batch(batch) == Pattern::SplitCenter;
+            let pattern = patterns[batch];
+            let rels = release_times(pattern);
+            let is_split = pattern == Pattern::SplitCenter;
             if batch != prev_batch {
                 prev_batch = batch;
                 chain_fired = [false; 4];
                 drop_fired = [false; 4];
                 exit_fired = false;
-                if loop_mode && batch == 0 {
-                    wrap_fired = false;
-                    complete_fired = false;
-                }
                 if is_split {
                     sfx.play(SfxEvent::SlideInRight);
                     sfx.play(SfxEvent::SlideInLeft);
                 } else {
-                    sfx.play(if batch % 2 == 0 {
+                    sfx.play(if pattern != Pattern::RightToLeft {
                         SfxEvent::SlideInRight
                     } else {
                         SfxEvent::SlideInLeft
@@ -135,20 +140,21 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
                 }
                 if !is_split && j > 0 && !chain_fired[j] && bt >= rels[j - 1] + 0.04 {
                     chain_fired[j] = true;
-                    sfx.play(if batch % 2 == 0 {
+                    sfx.play(if pattern != Pattern::RightToLeft {
                         SfxEvent::ChainRight
                     } else {
                         SfxEvent::ChainLeft
                     });
                 }
             }
-            if !exit_fired && bt >= 2.31 {
+            let exit_start = if is_split { P03_EXIT_START } else { EXIT_START };
+            if !exit_fired && bt >= exit_start {
                 exit_fired = true;
                 if is_split {
                     sfx.play(SfxEvent::SlideOutRight);
                     sfx.play(SfxEvent::SlideOutLeft);
                 } else {
-                    sfx.play(if batch % 2 == 0 {
+                    sfx.play(if pattern != Pattern::RightToLeft {
                         SfxEvent::SlideOutRight
                     } else {
                         SfxEvent::SlideOutLeft
@@ -168,7 +174,7 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
 
         let (cols, rows) = term_size();
         let width = (cols as usize).saturating_sub(1).clamp(21, 89);
-        let scene = demo_scene(phase_t, width);
+        let scene = demo_scene(phase_t, width, &patterns);
 
         if cols >= 20 && rows >= 6 {
             let frame = render_to_ansi(&scene, cols, rows, &style);

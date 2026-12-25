@@ -1,6 +1,6 @@
 use crate::config::{SizeMode, Theme};
 use crate::motion::{
-    FALL, HANG_OFFSET, P03_SQ_RATIO, PERIOD, Pattern, RAIL_Y, candy_sway, positions, release_dx,
+    FALL, HANG_OFFSET, P03_SQ_RATIO, PERIOD, Pattern, PatternPlan, RAIL_Y, candy_sway, positions, release_dx,
     release_height_for, release_times,
 };
 use crate::state::{FallingCandy, Scene, TOTAL_STEPS};
@@ -1479,7 +1479,7 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, style: &RenderStyle) -> Re
         let mini_gap = ((mid_i - 2) / 6).clamp(3, 4) as f64;
         let scale_x = mini_gap / full_gap;
         let full_mid = (full_w as usize / 2) as f64;
-        let pat = Pattern::for_batch(scene.batch);
+        let pat = scene.pattern;
         let is_top = pat == Pattern::Top;
         let is_split = pat == Pattern::SplitCenter;
         // Draw in reverse order so j=1 sits in front at center (mid) during P03 squeeze,
@@ -1626,7 +1626,7 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, style: &RenderStyle) -> Re
                 3
             };
             if fy < 3 || scene.fill_level < 10.0 {
-                let fx = if Pattern::for_batch(f.batch) == Pattern::SplitCenter {
+                let fx = if f.start_dx != 0.0 {
                     mid_i + [1, 0, 0, -1][f.j.min(3)]
                 } else {
                     mid_i
@@ -1710,14 +1710,15 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, style: &RenderStyle) -> Re
     }
 }
 
-pub fn demo_scene(seconds: f64, width: usize) -> Scene {
-    let fill_duration = PERIOD * 5.0;
-    let batch = ((seconds / PERIOD) as usize).min(4);
+pub fn demo_scene(seconds: f64, width: usize, patterns: &PatternPlan) -> Scene {
+    let fill_duration = PERIOD * patterns.len() as f64;
+    let batch = ((seconds / PERIOD) as usize).min(patterns.len() - 1);
+    let pattern = patterns[batch];
     let t = seconds - batch as f64 * PERIOD;
     let gap = gap_for_width(width);
     let show_rail = seconds < fill_duration - 0.12;
-    let hooks = positions(batch, t, width as f64, gap, RAIL_Y);
-    let batch_rels = release_times(batch);
+    let hooks = positions(pattern, t, width as f64, gap, RAIL_Y);
+    let batch_rels = release_times(pattern);
     let mut hanging = [false; 4];
     for j in 0..4 {
         hanging[j] = t < batch_rels[j];
@@ -1725,9 +1726,9 @@ pub fn demo_scene(seconds: f64, width: usize) -> Scene {
 
     let mut fill_level = 0.0;
     let mut falling = Vec::new();
-    for k in 0..5 {
+    for (k, &batch_pattern) in patterns.iter().enumerate() {
         let k_base = k as f64 * PERIOD;
-        let k_rels = release_times(k);
+        let k_rels = release_times(batch_pattern);
         for (j, &rel) in k_rels.iter().enumerate() {
             let elapsed = seconds - (k_base + rel + FALL);
             if elapsed >= 0.20 {
@@ -1742,8 +1743,8 @@ pub fn demo_scene(seconds: f64, width: usize) -> Scene {
                     falling.push(FallingCandy {
                         batch: k,
                         j,
-                        start_dx: release_dx(k, j),
-                        start_y: release_height_for(k, j),
+                        start_dx: release_dx(batch_pattern, j),
+                        start_y: release_height_for(batch_pattern, j),
                         elapsed: t - rel,
                         landed: false,
                         rise_elapsed: 0.0,
@@ -1757,10 +1758,11 @@ pub fn demo_scene(seconds: f64, width: usize) -> Scene {
     let wrap_elapsed = if finish >= 0.0 { Some(finish) } else { None };
     Scene {
         show_rail,
+        pattern,
         batch,
         hooks,
         hanging,
-        sway_x: candy_sway(batch, t),
+        sway_x: candy_sway(pattern, t),
         falling,
         fill_level,
         wrap_elapsed,
@@ -1782,6 +1784,26 @@ pub fn color_reset() -> Color {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    const PATTERNS: PatternPlan = [
+        Pattern::LeftToRight, Pattern::RightToLeft, Pattern::Top,
+        Pattern::SplitCenter, Pattern::LeftToRight,
+    ];
+
+    #[test]
+    fn demo_uses_selected_release_times_for_each_batch() {
+        use Pattern::*;
+        let patterns = [SplitCenter, LeftToRight, Top, Top, RightToLeft];
+        let early = demo_scene(1.05, 89, &patterns);
+        assert!(early.falling.is_empty());
+        assert!(early.hanging[0]);
+        let split = demo_scene(1.25, 89, &patterns);
+        assert_eq!(split.falling[0].start_dx, 0.48);
+        let next = demo_scene(PERIOD + 1.05, 89, &patterns);
+        assert_eq!(next.fill_level, 4.0);
+        assert_eq!(next.falling[0].start_dx, 0.0);
+        assert_eq!(next.pattern, LeftToRight);
+    }
 
     #[test]
     fn rainbow_keeps_bright_distinct_hues() {
@@ -1816,10 +1838,10 @@ mod tests {
     fn rainbow_follows_candy_through_release_and_resize() {
         let style = RenderStyle::from_seed(Theme::Ansi16, SizeMode::Auto, Some(4));
         for batch in 0..5 {
-            let release = PERIOD * batch as f64 + release_times(batch)[0];
+            let release = PERIOD * batch as f64 + release_times(PATTERNS[batch])[0];
             let (dark, bright) = style.candy(batch, 0).ansi_pair();
             for t in [release - 0.03, release + 0.03] {
-                let scene = demo_scene(t, 89);
+                let scene = demo_scene(t, 89, &PATTERNS);
                 let mini = render_to_ansi(&scene, 90, 10, &style);
                 let full = render_to_ansi(&scene, 90, 25, &style);
                 let bright_code = format!("\x1b[{}m", 90 + bright - 8);
@@ -1833,7 +1855,7 @@ mod tests {
 
     #[test]
     fn renders_all_three_themes_and_dynamic_sizes() {
-        let s = demo_scene(1.1, 89);
+        let s = demo_scene(1.1, 89, &PATTERNS);
         let f_orig = render_to_ansi(&s, 90, 25, &RenderStyle::new(Theme::TrueColor, SizeMode::Full, false));
         assert_eq!(f_orig.lines.len(), 24);
         assert!(f_orig.lines.iter().any(|l| l.contains('─')));
@@ -1869,15 +1891,15 @@ mod tests {
         assert_eq!(f_mini_256.lines.len(), 5);
         assert!(f_mini_256.lines.iter().any(|l| l.contains("38;5;")));
 
-        let f_wrap = render_to_ansi(&demo_scene(17.1, 60), 60, 10, &RenderStyle::new(Theme::Ansi16, SizeMode::Mini, false));
+        let f_wrap = render_to_ansi(&demo_scene(17.1, 60, &PATTERNS), 60, 10, &RenderStyle::new(Theme::Ansi16, SizeMode::Mini, false));
         assert_eq!(f_wrap.lines.len(), 5);
         assert!(f_wrap.lines.iter().any(|l| l.contains('⋈')));
 
-        let f_top = render_to_ansi(&demo_scene(PERIOD * 2.0 + 0.13, 60), 60, 10, &RenderStyle::new(Theme::Ansi16, SizeMode::Mini, false));
+        let f_top = render_to_ansi(&demo_scene(PERIOD * 2.0 + 0.13, 60, &PATTERNS), 60, 10, &RenderStyle::new(Theme::Ansi16, SizeMode::Mini, false));
         assert_eq!(f_top.lines.len(), 5);
         assert!(f_top.lines.iter().any(|l| l.contains('•')));
 
-        let p03_scene = demo_scene(PERIOD * 3.0 + 1.25, 89);
+        let p03_scene = demo_scene(PERIOD * 3.0 + 1.25, 89, &PATTERNS);
         assert_eq!(p03_scene.batch, 3);
         assert!(!p03_scene.falling.is_empty());
         assert!((p03_scene.falling[0].start_dx - 0.48).abs() < 1e-6);
@@ -1898,7 +1920,7 @@ mod tests {
 
     #[test]
     fn ansi_rle_deduplicates_rail_colors() {
-        let s = demo_scene(0.2, 89);
+        let s = demo_scene(0.2, 89, &PATTERNS);
         let f = render_to_ansi(&s, 90, 25, &RenderStyle::new(Theme::TrueColor, SizeMode::Full, false));
         let rail_row = f.lines.iter().find(|l| l.contains('─')).unwrap();
         let esc_count = rail_row.matches("\x1b[38;2;").count();
@@ -1908,10 +1930,10 @@ mod tests {
     #[test]
     fn frame_render_is_fast() {
         let style = RenderStyle::new(Theme::TrueColor, SizeMode::Full, false);
-        let _ = render_to_ansi(&demo_scene(1.0, 89), 90, 25, &style);
+        let _ = render_to_ansi(&demo_scene(1.0, 89, &PATTERNS), 90, 25, &style);
         let t0 = Instant::now();
         for i in 0..60 {
-            let s = demo_scene(i as f64 * 0.3, 89);
+            let s = demo_scene(i as f64 * 0.3, 89, &PATTERNS);
             let _ = render_to_ansi(&s, 90, 25, &style);
         }
         let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 60.0;

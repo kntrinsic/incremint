@@ -1,3 +1,4 @@
+use std::hash::{BuildHasher, RandomState};
 use std::f64::consts::PI;
 
 pub const RELEASE: [f64; 4] = [1.0, 116.0 / 90.0, 135.0 / 90.0, 152.0 / 90.0];
@@ -38,14 +39,38 @@ pub enum Pattern {
     SplitCenter,
 }
 
-impl Pattern {
-    pub fn for_batch(batch: usize) -> Self {
-        match batch % 5 {
-            1 => Pattern::RightToLeft,
-            2 => Pattern::Top,
-            3 => Pattern::SplitCenter,
-            _ => Pattern::LeftToRight,
+pub const BATCHES: usize = 5;
+pub type PatternPlan = [Pattern; BATCHES];
+
+#[derive(Default)]
+pub struct PatternPicker {
+    next_from_right: bool,
+}
+
+impl PatternPicker {
+    pub fn next_plan(&mut self) -> PatternPlan {
+        // Draw once per batch. Two of the 20 slots are special, one per pattern.
+        let random = RandomState::new();
+        std::array::from_fn(|i| self.pick(random.hash_one(i) % 20))
+    }
+
+    fn pick(&mut self, roll: u64) -> Pattern {
+        match roll {
+            0 => Pattern::Top,
+            1 => Pattern::SplitCenter,
+            _ => {
+                let from_right = self.next_from_right;
+                self.next_from_right = !from_right;
+                if from_right { Pattern::RightToLeft } else { Pattern::LeftToRight }
+            }
         }
+    }
+}
+
+impl Pattern {
+    // Top enters vertically, then advances the hooks to the right.
+    pub fn direction(self) -> f64 {
+        if self == Self::RightToLeft { -1.0 } else { 1.0 }
     }
 }
 
@@ -65,8 +90,8 @@ pub fn ease_in_quad(t: f64, a: f64, b: f64, v0: f64, v1: f64) -> f64 {
     v0 + (v1 - v0) * (u * u)
 }
 
-pub fn release_times(batch: usize) -> [f64; 4] {
-    if Pattern::for_batch(batch) == Pattern::SplitCenter {
+pub fn release_times(pattern: Pattern) -> [f64; 4] {
+    if pattern == Pattern::SplitCenter {
         P03_RELEASE
     } else {
         RELEASE
@@ -74,8 +99,8 @@ pub fn release_times(batch: usize) -> [f64; 4] {
 }
 
 /// Normalized X release offset (in `gap` units) from center for candy `j`.
-pub fn release_dx(batch: usize, j: usize) -> f64 {
-    if Pattern::for_batch(batch) == Pattern::SplitCenter {
+pub fn release_dx(pattern: Pattern, j: usize) -> f64 {
+    if pattern == Pattern::SplitCenter {
         const NORM: [f64; 4] = [1.5, 0.5, -0.5, -1.5];
         NORM[j.min(3)] * P03_SQ_RATIO
     } else {
@@ -130,8 +155,8 @@ pub fn release_dip(t: f64) -> f64 {
     dy
 }
 
-pub fn release_dip_for(batch: usize, t: f64) -> f64 {
-    if Pattern::for_batch(batch) != Pattern::SplitCenter {
+pub fn release_dip_for(pattern: Pattern, t: f64) -> f64 {
+    if pattern != Pattern::SplitCenter {
         return release_dip(t);
     }
     let mut dy = 0.0;
@@ -151,17 +176,17 @@ pub fn release_height(index: usize) -> f64 {
     RAIL_Y + release_dip(RELEASE[index.min(3)]) + HANG_OFFSET
 }
 
-pub fn release_height_for(batch: usize, index: usize) -> f64 {
-    let rels = release_times(batch);
-    RAIL_Y + release_dip_for(batch, rels[index.min(3)]) + HANG_OFFSET
+pub fn release_height_for(pattern: Pattern, index: usize) -> f64 {
+    let rels = release_times(pattern);
+    RAIL_Y + release_dip_for(pattern, rels[index.min(3)]) + HANG_OFFSET
 }
 
 /// Horizontal pendulum lag and damped overshoot (matching crane_00.json).
-pub fn candy_sway(batch: usize, t: f64) -> f64 {
-    match Pattern::for_batch(batch) {
+pub fn candy_sway(pattern: Pattern, t: f64) -> f64 {
+    match pattern {
         Pattern::Top | Pattern::SplitCenter => 0.0,
         Pattern::LeftToRight | Pattern::RightToLeft => {
-            let d = if batch % 2 == 0 { 1.0 } else { -1.0 };
+            let d = pattern.direction();
             let lag_end = ENTRY_LR - 0.08;
             if t < lag_end {
                 -d * 1.4
@@ -182,9 +207,9 @@ pub fn idle_sway(anim_time: f64) -> f64 {
     (anim_time * 2.0 * PI * 0.55).sin() * 0.55
 }
 
-pub fn positions(batch: usize, t: f64, width: f64, gap: f64, rail_y: f64) -> [(f64, f64); 4] {
+pub fn positions(pattern: Pattern, t: f64, width: f64, gap: f64, rail_y: f64) -> [(f64, f64); 4] {
     let cx = (width as usize / 2) as f64;
-    if Pattern::for_batch(batch) == Pattern::SplitCenter {
+    if pattern == Pattern::SplitCenter {
         let norm = [1.5 * gap, 0.5 * gap, -0.5 * gap, -1.5 * gap];
         let sq = norm.map(|v| v * P03_SQ_RATIO);
         let out_off = cx + 8.0;
@@ -195,7 +220,7 @@ pub fn positions(batch: usize, t: f64, width: f64, gap: f64, rail_y: f64) -> [(f
             -(out_off + 4.0),
             -(out_off + gap + 4.0),
         ];
-        let dip = release_dip_for(batch, t);
+        let dip = release_dip_for(pattern, t);
         let mut out = [(0.0, 0.0); 4];
         for j in 0..4 {
             let dx = if t < P03_ENTRY_OVER {
@@ -222,9 +247,9 @@ pub fn positions(batch: usize, t: f64, width: f64, gap: f64, rail_y: f64) -> [(f
         return out;
     }
 
-    let d = if batch % 2 == 0 { 1.0 } else { -1.0 };
+    let d = pattern.direction();
     let off = (cx + 8.0) / gap;
-    let top = Pattern::for_batch(batch) == Pattern::Top;
+    let top = pattern == Pattern::Top;
     let p = progress(t, if top { 0.0 } else { off });
     let mut y = if top {
         let mut ty = ease_out_quad(t, 0.0, ENTRY_TOP, -14.0, rail_y);
@@ -246,7 +271,7 @@ pub fn positions(batch: usize, t: f64, width: f64, gap: f64, rail_y: f64) -> [(f
 /// Live-mode hook positions for a batch where `batch_p` tracks active index.
 #[allow(clippy::too_many_arguments)]
 pub fn live_positions(
-    batch: usize,
+    pattern: Pattern,
     batch_p: f64,
     entry_u: f64,
     exit_elapsed: f64,
@@ -256,7 +281,7 @@ pub fn live_positions(
     rail_y: f64,
 ) -> [(f64, f64); 4] {
     let cx = (width as usize / 2) as f64;
-    if Pattern::for_batch(batch) == Pattern::SplitCenter {
+    if pattern == Pattern::SplitCenter {
         let exit_u = exit_elapsed / P03_EXIT_DUR;
         let norm = [1.5 * gap, 0.5 * gap, -0.5 * gap, -1.5 * gap];
         let sq = norm.map(|v| v * P03_SQ_RATIO);
@@ -288,9 +313,9 @@ pub fn live_positions(
         return out;
     }
 
-    let d = if batch % 2 == 0 { 1.0 } else { -1.0 };
+    let d = pattern.direction();
     let off = (cx + 8.0) / gap;
-    let top = Pattern::for_batch(batch) == Pattern::Top;
+    let top = pattern == Pattern::Top;
 
     let p = if top {
         batch_p
@@ -325,22 +350,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn special_patterns_each_get_one_slot_and_preserve_alternation() {
+        use Pattern::*;
+        let mut picker = PatternPicker::default();
+        let slots = (0..20).map(|roll| picker.pick(roll)).collect::<Vec<_>>();
+        assert_eq!(slots.iter().filter(|&&p| p == Top).count(), 1);
+        assert_eq!(slots.iter().filter(|&&p| p == SplitCenter).count(), 1);
+        assert_eq!(slots.iter().filter(|&&p| p == LeftToRight).count(), 9);
+        assert_eq!(slots.iter().filter(|&&p| p == RightToLeft).count(), 9);
+
+        let first = [2, 0, 3, 4, 1].map(|roll| picker.pick(roll));
+        let next = [1, 0, 0, 19, 2].map(|roll| picker.pick(roll));
+        assert_eq!(first, [LeftToRight, Top, RightToLeft, LeftToRight, SplitCenter]);
+        assert_eq!(next, [SplitCenter, Top, Top, RightToLeft, LeftToRight]);
+    }
+
+    #[test]
     fn rail_fixed_and_dip_positive() {
         for &r in &RELEASE {
             assert!(release_dip(r) > 0.5);
         }
         for &r in &P03_RELEASE {
-            assert!(release_dip_for(3, r) > 0.5);
+            assert!(release_dip_for(Pattern::SplitCenter, r) > 0.5);
         }
-        let pos = positions(2, 0.08, 89.0, 14.0, RAIL_Y);
+        let pos = positions(Pattern::Top, 0.08, 89.0, 14.0, RAIL_Y);
         assert!(pos[0].1 < 0.0);
-        let pos_arr = positions(2, 0.4, 89.0, 14.0, RAIL_Y);
+        let pos_arr = positions(Pattern::Top, 0.4, 89.0, 14.0, RAIL_Y);
         assert!((pos_arr[0].1 - RAIL_Y).abs() < 1e-6);
     }
 
     #[test]
     fn horizontal_pullback_matches_demo_and_live() {
-        for (batch, direction) in [(0, 1.0), (1, -1.0), (4, 1.0)] {
+        for (pattern, direction) in [(Pattern::LeftToRight, 1.0), (Pattern::RightToLeft, -1.0)] {
             for gap in [3.0, 13.0] {
                 for (t, offset) in [
                     (RELEASE[3] + FALL, 0.0),
@@ -348,9 +389,9 @@ mod tests {
                     (EXIT_START, -0.6 * gap),
                     (EXIT_END, 52.0),
                 ] {
-                    let demo = positions(batch, t, 89.0, gap, RAIL_Y);
+                    let demo = positions(pattern, t, 89.0, gap, RAIL_Y);
                     let live = live_positions(
-                        batch, 3.0, 1.0, t - RELEASE[3], 0.0, 89.0, gap, RAIL_Y,
+                        pattern, 3.0, 1.0, t - RELEASE[3], 0.0, 89.0, gap, RAIL_Y,
                     );
                     for j in 0..4 {
                         let x = 44.0 + direction * ((3 - j) as f64 * gap + offset);
@@ -360,28 +401,28 @@ mod tests {
                 }
             }
         }
-        assert_eq!(positions(2, EXIT_START, 89.0, 13.0, RAIL_Y)[3].0, 44.0);
+        assert_eq!(positions(Pattern::Top, EXIT_START, 89.0, 13.0, RAIL_Y)[3].0, 44.0);
     }
 
     #[test]
     fn split_center_phases_and_release_dx() {
         let gap = 14.0;
         let cx = 44.0;
-        let p_enter = positions(3, 0.0, 89.0, gap, RAIL_Y);
+        let p_enter = positions(Pattern::SplitCenter, 0.0, 89.0, gap, RAIL_Y);
         assert!(p_enter[0].0 > cx && p_enter[1].0 > cx);
         assert!(p_enter[2].0 < cx && p_enter[3].0 < cx);
 
-        let p_hold = positions(3, 0.65, 89.0, gap, RAIL_Y);
+        let p_hold = positions(Pattern::SplitCenter, 0.65, 89.0, gap, RAIL_Y);
         assert!((p_hold[0].0 - (cx + 1.5 * gap)).abs() < 1e-6);
         assert!((p_hold[3].0 - (cx - 1.5 * gap)).abs() < 1e-6);
 
-        let p_sq = positions(3, P03_DROP0, 89.0, gap, RAIL_Y);
-        assert!((p_sq[0].0 - (cx + release_dx(3, 0) * gap)).abs() < 1e-6);
-        assert!((p_sq[3].0 - (cx + release_dx(3, 3) * gap)).abs() < 1e-6);
+        let p_sq = positions(Pattern::SplitCenter, P03_DROP0, 89.0, gap, RAIL_Y);
+        assert!((p_sq[0].0 - (cx + release_dx(Pattern::SplitCenter, 0) * gap)).abs() < 1e-6);
+        assert!((p_sq[3].0 - (cx + release_dx(Pattern::SplitCenter, 3) * gap)).abs() < 1e-6);
 
-        assert!(release_dx(3, 0) > release_dx(3, 1));
-        assert!(release_dx(3, 1) > release_dx(3, 2));
-        assert!(release_dx(3, 2) > release_dx(3, 3));
-        assert_eq!(release_dx(0, 0), 0.0);
+        assert!(release_dx(Pattern::SplitCenter, 0) > release_dx(Pattern::SplitCenter, 1));
+        assert!(release_dx(Pattern::SplitCenter, 1) > release_dx(Pattern::SplitCenter, 2));
+        assert!(release_dx(Pattern::SplitCenter, 2) > release_dx(Pattern::SplitCenter, 3));
+        assert_eq!(release_dx(Pattern::LeftToRight, 0), 0.0);
     }
 }
