@@ -13,6 +13,7 @@ IncreMint は、ダウンロードの進捗を 3DS eShop 風のアニメーシ�
 # デモ再生
 incremint demo --duration 16
 incremint demo --theme terminal --loop
+incremint demo --rainbow --loop
 
 # コマンドのラップ
 incremint -- curl -fL -o file.bin https://example.org/file.bin
@@ -21,6 +22,12 @@ incremint -- wget https://example.org/file.bin
 # パイプフィルタ
 curl -fsSL https://example.org/file.bin | incremint pipe --total 1048576 > file.bin
 ```
+
+## キャンディの配色
+
+`--rainbow` を付けると、キャンディの明るさと陰影を保ちながら色相を変えます。TrueColor と ANSI256 では20個を別々の色にし、ANSI16 では明るい有彩色6色を順に使います。デモのループごとに開始色が変わります。
+
+常に有効にするには `incremint.toml` の `[ui]` に `rainbow = true` を設定します。`--no-rainbow` でその実行だけ既定の5色に戻せます。
 
 ## ビルドとテスト
 

@@ -39,8 +39,6 @@ pub enum ProgressInput {
 pub struct FallingCandy {
     pub batch: usize,
     pub j: usize,
-    pub shape: usize,
-    pub palette: usize,
     pub start_dx: f64,
     pub start_y: f64,
     pub elapsed: f64,
@@ -464,8 +462,6 @@ impl LiveState {
                 self.falling.push(FallingCandy {
                     batch: self.batch,
                     j,
-                    shape: (self.batch + j) % 5,
-                    palette: (self.batch * 2 + j) % 5,
                     start_dx: release_dx(self.batch, j),
                     start_y: RAIL_Y + HANG_OFFSET + 1.0,
                     elapsed: 0.0,

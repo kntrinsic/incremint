@@ -9,7 +9,7 @@ mod terminal;
 use adapters::{RawLog, detect_adapter, pipe, prepare_args, read_stderr_loop};
 use config::{AppConfig, CommandKind, UiMode, ViewMode, parse_cli, usage_text};
 use motion::{PERIOD, Pattern, release_times};
-use render::{demo_scene, gap_for_width, render_to_ansi};
+use render::{RenderStyle, demo_scene, gap_for_width, render_to_ansi};
 use sfx::{SfxEvent, SfxPlayer};
 use state::{JobPhase, LiveState, ProgressInput};
 use std::env;
@@ -75,6 +75,8 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
     };
 
     let mut writer = FrameWriter::new();
+    let mut style = RenderStyle::new(cfg.theme, cfg.size_mode, cfg.rainbow);
+    let mut cycle = 0;
     let start = Instant::now();
     let mut next_frame = Instant::now();
     let total_demo = 20.5_f64;
@@ -95,6 +97,11 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
             (elapsed % duration) / duration * total_demo
         };
 
+        let current_cycle = (elapsed / duration) as u64;
+        if loop_mode && cfg.rainbow && cycle != current_cycle {
+            cycle = current_cycle;
+            style = RenderStyle::new(cfg.theme, cfg.size_mode, true);
+        }
         let fill_dur = PERIOD * 5.0;
         if phase_t < fill_dur {
             let batch = ((phase_t / PERIOD) as usize).min(4);
@@ -164,7 +171,7 @@ fn run_demo(cfg: &AppConfig, loop_mode: bool, duration: f64) -> i32 {
         let scene = demo_scene(phase_t, width);
 
         if cols >= 20 && rows >= 6 {
-            let frame = render_to_ansi(&scene, cols, rows, cfg.theme, cfg.size_mode);
+            let frame = render_to_ansi(&scene, cols, rows, &style);
             let status = format!(
                 "Demo {:4.1}s / {:4.1}s  (theme: {:?}, size: {:?}, Ctrl+C to quit)",
                 phase_t, duration, cfg.theme, cfg.size_mode
@@ -209,6 +216,7 @@ fn run_pipe_mode(cfg: &AppConfig, total: Option<u64>) -> i32 {
             None
         };
         let mut writer = FrameWriter::new();
+        let style = RenderStyle::new(cfg.theme, cfg.size_mode, cfg.rainbow);
         let mut state = LiveState::new(
             cfg.click_to_open,
             cfg.auto_open_seconds,
@@ -256,7 +264,7 @@ fn run_pipe_mode(cfg: &AppConfig, total: Option<u64>) -> i32 {
             let status = state.summary_line(cols as usize);
             if guard.is_some() && cols >= 20 && rows >= 6 {
                 last_gift_rect =
-                    render_view(&mut writer, &state, &raw_log, view, cfg, &status, cols, rows);
+                    render_view(&mut writer, &state, &raw_log, view, &style, &status, cols, rows);
             } else {
                 let _ = draw_compact_line(&status, cols);
             }
@@ -302,7 +310,7 @@ fn run_pipe_mode(cfg: &AppConfig, total: Option<u64>) -> i32 {
                 &mut state,
                 &raw_log,
                 &mut view,
-                cfg,
+                &style,
                 &sfx,
                 &mut last_gift_rect,
             );
@@ -373,6 +381,7 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
         None
     };
     let mut writer = FrameWriter::new();
+    let style = RenderStyle::new(cfg.theme, cfg.size_mode, cfg.rainbow);
 
     let mut state = LiveState::new(
         cfg.click_to_open,
@@ -427,7 +436,7 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
         let status = state.summary_line(cols as usize);
         if guard.is_some() && cols >= 20 && rows >= 6 {
             last_gift_rect =
-                render_view(&mut writer, &state, &raw_log, view, cfg, &status, cols, rows);
+                render_view(&mut writer, &state, &raw_log, view, &style, &status, cols, rows);
         } else {
             let _ = draw_compact_line(&status, cols);
         }
@@ -478,7 +487,7 @@ fn run_wrap(cfg: &AppConfig, program: &str, args: &[String]) -> i32 {
             &mut state,
             &raw_log,
             &mut view,
-            cfg,
+            &style,
             &sfx,
             &mut last_gift_rect,
         );
@@ -505,7 +514,7 @@ fn finish_animation_loop(
     state: &mut LiveState,
     raw_log: &Arc<Mutex<RawLog>>,
     view: &mut ViewMode,
-    cfg: &AppConfig,
+    style: &RenderStyle,
     sfx: &SfxPlayer,
     last_gift_rect: &mut Option<(u16, u16, u16, u16)>,
 ) {
@@ -523,7 +532,7 @@ fn finish_animation_loop(
         let status = state.summary_line(cols as usize);
         if cols >= 20 && rows >= 6 {
             *last_gift_rect =
-                render_view(writer, state, raw_log, *view, cfg, &status, cols, rows);
+                render_view(writer, state, raw_log, *view, style, &status, cols, rows);
         } else {
             let _ = draw_compact_line(&status, cols);
         }
@@ -565,7 +574,7 @@ fn render_view(
     state: &LiveState,
     raw_log: &Arc<Mutex<RawLog>>,
     view: ViewMode,
-    cfg: &AppConfig,
+    style: &RenderStyle,
     status: &str,
     cols: u16,
     rows: u16,
@@ -575,7 +584,7 @@ fn render_view(
             let width = (cols as usize).saturating_sub(1).clamp(21, 89);
             let gap = gap_for_width(width);
             let scene = state.to_scene(width, gap);
-            let frame = render_to_ansi(&scene, cols, rows, cfg.theme, cfg.size_mode);
+            let frame = render_to_ansi(&scene, cols, rows, style);
             let _ = writer.draw_eshop(&frame.lines, status, cols, rows);
             frame.gift_rect
         }

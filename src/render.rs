@@ -3,7 +3,8 @@ use crate::motion::{
     FALL, HANG_OFFSET, P03_SQ_RATIO, PERIOD, Pattern, RAIL_Y, candy_sway, positions, release_dx,
     release_height_for, release_times,
 };
-use crate::state::{FallingCandy, Scene};
+use crate::state::{FallingCandy, Scene, TOTAL_STEPS};
+use std::hash::{BuildHasher, RandomState};
 use crossterm::style::Color;
 use std::collections::HashMap;
 use std::f64::consts::TAU;
@@ -31,7 +32,8 @@ pub const ALPHA_CUTOFF: f64 = 0.30;
 const BG_RGB: [f64; 3] = [18.0, 20.0, 24.0];
 const RAIL_RGB: (u8, u8, u8) = (253, 167, 0);
 
-const COLORS: [([f64; 3], [f64; 3]); 5] = [
+type Ramp = ([f64; 3], [f64; 3]);
+const COLORS: [Ramp; 5] = [
     ([202.0, 40.0, 3.0], [255.0, 92.0, 33.0]),
     ([111.0, 181.0, 4.0], [166.0, 245.0, 27.0]),
     ([0.0, 125.0, 202.0], [31.0, 196.0, 255.0]),
@@ -106,7 +108,6 @@ struct ConfettiSpec {
     color: [f64; 3],
 }
 
-static CANDY_CACHE: OnceLock<Vec<Vec<SpritePx>>> = OnceLock::new();
 static CRANE_CACHE: OnceLock<Vec<SpritePx>> = OnceLock::new();
 static BOX_CACHE: OnceLock<Mutex<HashMap<usize, BoxLayers>>> = OnceLock::new();
 static CONFETTI_CACHE: OnceLock<Vec<ConfettiSpec>> = OnceLock::new();
@@ -241,8 +242,87 @@ fn candy_sdf(shape: usize, nx: f64, ny: f64) -> f64 {
     }
 }
 
-fn shade_candy(shape: usize, palette: usize, nx: f64, ny: f64, d: f64) -> [f64; 3] {
-    let (top, bottom) = COLORS[palette % 5];
+// One color and one lazily built sprite per candy, shared by all frames and sizes.
+struct Candy {
+    shape: usize,
+    ramp: Ramp,
+    bright: ColorKey,
+    sprite: OnceLock<Vec<SpritePx>>,
+}
+
+impl Candy {
+    fn sprite(&self) -> &[SpritePx] {
+        self.sprite.get_or_init(|| build_candy_sprite(self.shape, self.ramp))
+    }
+
+    fn ansi_pair(&self) -> (u8, u8) {
+        let ColorKey::Ansi16(bright) = self.bright else {
+            unreachable!("ANSI16 renderer requires an ANSI16 palette");
+        };
+        (bright - 8, bright)
+    }
+}
+
+pub struct RenderStyle {
+    theme: Theme,
+    size_mode: SizeMode,
+    candies: [Candy; TOTAL_STEPS],
+}
+
+impl RenderStyle {
+    pub fn new(theme: Theme, size_mode: SizeMode, rainbow: bool) -> Self {
+        let seed = rainbow.then(|| RandomState::new().hash_one(()));
+        Self::from_seed(theme, size_mode, seed)
+    }
+
+    fn from_seed(theme: Theme, size_mode: SizeMode, seed: Option<u64>) -> Self {
+        let original = mini_palette(theme).candies;
+        let candies = std::array::from_fn(|i| {
+            let (batch, j) = (i / 4, i % 4);
+            let (ramp, bright) = if let Some(seed) = seed {
+                rainbow_color(theme, seed, i)
+            } else {
+                let p = (batch * 2 + j) % COLORS.len();
+                (COLORS[p], original[p])
+            };
+            Candy { shape: (batch + j) % 5, ramp, bright, sprite: OnceLock::new() }
+        });
+        Self { theme, size_mode, candies }
+    }
+
+    fn candy(&self, batch: usize, j: usize) -> &Candy {
+        &self.candies[batch * 4 + j]
+    }
+}
+
+// HSV shadow and light levels match the medians of the original five ramps.
+fn rainbow_color(theme: Theme, seed: u64, index: usize) -> (Ramp, ColorKey) {
+    const BRIGHT: [u8; 6] = [9, 11, 10, 14, 12, 13];
+    let slot = (seed as usize % 6 + index) % 6;
+    let hue = match theme {
+        Theme::Ansi16 => slot as f64 / 6.0,
+        // Whole-degree starts keep all 20 hues distinct on the ANSI256 cube.
+        Theme::Ansi256 => ((seed % 360) as usize + 126 * index) as f64 / 360.0,
+        Theme::TrueColor => (seed >> 11) as f64 / (1u64 << 53) as f64 + 0.35 * index as f64,
+    };
+    let hsv = |s: f64, v: f64| {
+        [5.0, 3.0, 1.0].map(|offset| {
+            let k = (hue * 6.0 + offset) % 6.0;
+            let chroma = k.min(4.0 - k).clamp(0.0, 1.0);
+            (255.0 * v * (1.0 - s * chroma)).round()
+        })
+    };
+    let ramp = (hsv(0.985, 0.792), hsv(0.878, 1.0));
+    let [r, g, b] = ramp.1.map(|c| c as u8);
+    let bright = match theme {
+        Theme::TrueColor => ColorKey::Rgb(r, g, b),
+        Theme::Ansi256 => ColorKey::Ansi256(rgb_to_ansi256(r, g, b)),
+        Theme::Ansi16 => ColorKey::Ansi16(BRIGHT[slot]),
+    };
+    (ramp, bright)
+}
+
+fn shade_candy(shape: usize, (top, bottom): Ramp, nx: f64, ny: f64, d: f64) -> [f64; 3] {
     let mut rgb = mix3(top, bottom, smoothstep(-0.59, 0.65, ny));
     let rim = smoothstep(-0.23, -0.04, d) * smoothstep(0.15, 0.80, ny);
     rgb = mix3(rgb, [255.0, 252.0, 195.0], 0.32 * rim);
@@ -252,54 +332,45 @@ fn shade_candy(shape: usize, palette: usize, nx: f64, ny: f64, d: f64) -> [f64; 
     mix3(rgb, [255.0, 255.0, 250.0], glint.min(1.0))
 }
 
-fn candy_sprite(shape: usize, palette: usize) -> &'static [SpritePx] {
-    let cache = CANDY_CACHE.get_or_init(|| {
-        let mut all = Vec::with_capacity(25);
-        let size = 11_i32;
-        let half = size / 2;
-        let aa = 0.08;
-        for s in 0..5 {
-            for p in 0..5 {
-                let mut items = Vec::new();
-                for py in 0..size {
-                    let dy = py - half;
-                    for px in 0..size {
-                        let dx = px - half;
-                        let (mut acc_a, mut acc_r, mut acc_g, mut acc_b) = (0.0, 0.0, 0.0, 0.0);
-                        for oy in SS_OFFSETS {
-                            let ny = (dy as f64 + oy) / CANDY_RADIUS;
-                            for ox in SS_OFFSETS {
-                                let nx = (dx as f64 + ox) / CANDY_RADIUS;
-                                let d = candy_sdf(s, nx, ny);
-                                let cov = clamp01(0.5 - d / aa);
-                                if cov > 0.0 {
-                                    let c = shade_candy(s, p, nx, ny, d);
-                                    acc_r += c[0] * cov;
-                                    acc_g += c[1] * cov;
-                                    acc_b += c[2] * cov;
-                                    acc_a += cov;
-                                }
-                            }
-                        }
-                        let a = acc_a * INV_SS2;
-                        if a >= ALPHA_CUTOFF {
-                            items.push(SpritePx {
-                                dx,
-                                dy,
-                                r: acc_r / acc_a,
-                                g: acc_g / acc_a,
-                                b: acc_b / acc_a,
-                                a,
-                            });
-                        }
+fn build_candy_sprite(shape: usize, ramp: Ramp) -> Vec<SpritePx> {
+    let size = 11_i32;
+    let half = size / 2;
+    let aa = 0.08;
+    let mut items = Vec::new();
+    for py in 0..size {
+        let dy = py - half;
+        for px in 0..size {
+            let dx = px - half;
+            let (mut acc_a, mut acc_r, mut acc_g, mut acc_b) = (0.0, 0.0, 0.0, 0.0);
+            for oy in SS_OFFSETS {
+                let ny = (dy as f64 + oy) / CANDY_RADIUS;
+                for ox in SS_OFFSETS {
+                    let nx = (dx as f64 + ox) / CANDY_RADIUS;
+                    let d = candy_sdf(shape, nx, ny);
+                    let cov = clamp01(0.5 - d / aa);
+                    if cov > 0.0 {
+                        let c = shade_candy(shape, ramp, nx, ny, d);
+                        acc_r += c[0] * cov;
+                        acc_g += c[1] * cov;
+                        acc_b += c[2] * cov;
+                        acc_a += cov;
                     }
                 }
-                all.push(items);
+            }
+            let a = acc_a * INV_SS2;
+            if a >= ALPHA_CUTOFF {
+                items.push(SpritePx {
+                    dx,
+                    dy,
+                    r: acc_r / acc_a,
+                    g: acc_g / acc_a,
+                    b: acc_b / acc_a,
+                    a,
+                });
             }
         }
-        all
-    });
-    &cache[(shape % 5) * 5 + (palette % 5)]
+    }
+    items
 }
 
 fn crane_sprite() -> &'static [SpritePx] {
@@ -513,7 +584,7 @@ pub fn gap_for_width(width: usize) -> f64 {
     ((mid - 4) / 3).clamp(10, 14) as f64
 }
 
-pub fn render_pixels_flat(scene: &Scene, width: usize) -> Vec<Pixel> {
+fn render_pixels_flat(scene: &Scene, width: usize, style: &RenderStyle) -> Vec<Pixel> {
     let mut grid = vec![Pixel::Empty; width * BASE_HEIGHT];
     let mid = width / 2;
 
@@ -532,7 +603,7 @@ pub fn render_pixels_flat(scene: &Scene, width: usize) -> Vec<Pixel> {
                     width,
                     hx + scene.sway_x,
                     hy + HANG_OFFSET,
-                    candy_sprite((scene.batch + j) % 5, (scene.batch * 2 + j) % 5),
+                    style.candy(scene.batch, j).sprite(),
                     None,
                 );
             }
@@ -586,7 +657,7 @@ pub fn render_pixels_flat(scene: &Scene, width: usize) -> Vec<Pixel> {
                 width,
                 mid as f64 + f.start_dx * gap,
                 y,
-                candy_sprite(f.shape, f.palette),
+                style.candy(f.batch, f.j).sprite(),
                 Some(clip_y),
             );
         }
@@ -717,12 +788,11 @@ fn draw_confetti(grid: &mut [Pixel], width: usize, mid: f64, clock: f64, spread:
     }
 }
 
-fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
+fn render_pixels_terminal(scene: &Scene, width: usize, style: &RenderStyle) -> Vec<Pixel> {
     let mut grid = vec![Pixel::Empty; width * BASE_HEIGHT];
     let mid = width / 2;
     let mid_f = mid as f64;
 
-    const CANDY_ANSI: [(u8, u8); 5] = [(1, 9), (2, 10), (6, 14), (3, 11), (5, 13)];
     const CONFETTI_ANSI: [u8; 5] = [9, 10, 14, 11, 13];
     const GLINT_ANSI: u8 = 15;
     const BOX_EDGE_ANSI: u8 = 7;
@@ -745,8 +815,9 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
         }
     };
 
-    let draw_candy_ansi = |g: &mut [Pixel], cx: f64, cy: f64, shape: usize, pal: usize, clip_y: Option<i32>| {
-        let (top_c, bot_c) = CANDY_ANSI[pal % 5];
+    let draw_candy_ansi = |g: &mut [Pixel], cx: f64, cy: f64, candy: &Candy, clip_y: Option<i32>| {
+        let shape = candy.shape;
+        let (top_c, bot_c) = candy.ansi_pair();
         let (gx, gy) = [(-2.0_f64, -2.0_f64), (-2.0, -2.0), (-1.0, -1.0), (-2.0, -2.0), (-1.0, -2.0)][shape % 5];
         let ix = cx.round() as i32;
         let iy = cy.round() as i32;
@@ -794,8 +865,7 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
                     &mut grid,
                     hx + scene.sway_x,
                     hy + HANG_OFFSET,
-                    (scene.batch + j) % 5,
-                    (scene.batch * 2 + j) % 5,
+                    style.candy(scene.batch, j),
                     None,
                 );
             }
@@ -821,8 +891,7 @@ fn render_pixels_terminal(scene: &Scene, width: usize) -> Vec<Pixel> {
                 &mut grid,
                 mid_f + f.start_dx * gap,
                 y,
-                f.shape,
-                f.palette,
+                style.candy(f.batch, f.j),
                 Some(clip_y),
             );
         }
@@ -1137,16 +1206,16 @@ pub fn render_to_ansi(
     scene: &Scene,
     term_cols: u16,
     term_rows: u16,
-    theme: Theme,
-    size_mode: SizeMode,
+    style: &RenderStyle,
 ) -> RenderedFrame {
-    let use_mini = match size_mode {
+    let theme = style.theme;
+    let use_mini = match style.size_mode {
         SizeMode::Mini => true,
         SizeMode::Full => false,
         SizeMode::Auto => term_rows < 25,
     };
     if use_mini {
-        return render_mini_to_ansi(scene, term_cols, theme);
+        return render_mini_to_ansi(scene, term_cols, style);
     }
 
     let usable_w = (term_cols as usize).saturating_sub(1).min(89);
@@ -1160,8 +1229,8 @@ pub fn render_to_ansi(
     let max_art_rows = (term_rows as usize).saturating_sub(1).clamp(10, BASE_HEIGHT / 2);
     let target_even = (max_art_rows * 2).min(BASE_HEIGHT);
     let grid = match theme {
-        Theme::TrueColor | Theme::Ansi256 => render_pixels_flat(scene, width),
-        Theme::Ansi16 => render_pixels_terminal(scene, width),
+        Theme::TrueColor | Theme::Ansi256 => render_pixels_flat(scene, width, style),
+        Theme::Ansi16 => render_pixels_terminal(scene, width, style),
     };
 
     let actual_art_rows = target_even / 2;
@@ -1374,7 +1443,7 @@ fn mini_confetti_burst(
     }
 }
 
-fn render_mini_to_ansi(scene: &Scene, term_cols: u16, theme: Theme) -> RenderedFrame {
+fn render_mini_to_ansi(scene: &Scene, term_cols: u16, style: &RenderStyle) -> RenderedFrame {
     const SHAPES: [char; 8] = ['■', '◆', '▲', '●', '★', '▼', '◎', '◈'];
     const FILL_BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     const HEIGHT: usize = 5;
@@ -1390,7 +1459,7 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, theme: Theme) -> RenderedF
 
     let mid = width / 2;
     let mid_i = mid as i32;
-    let pal = mini_palette(theme);
+    let pal = mini_palette(style.theme);
     let mut grid = vec![MiniCell::default(); width * HEIGHT];
 
     let put = |g: &mut [MiniCell], x: i32, y: i32, ch: char, fg: Option<ColorKey>, bg: Option<ColorKey>| {
@@ -1439,7 +1508,7 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, theme: Theme) -> RenderedF
                 continue;
             }
             let glyph = SHAPES[(scene.batch * 4 + j) % SHAPES.len()];
-            let fg = pal.candies[(scene.batch * 2 + j) % 5];
+            let fg = style.candy(scene.batch, j).bright;
             if is_top {
                 if hy < -7.5 {
                     continue;
@@ -1563,7 +1632,7 @@ fn render_mini_to_ansi(scene: &Scene, term_cols: u16, theme: Theme) -> RenderedF
                     mid_i
                 };
                 let glyph = SHAPES[(f.batch * 4 + f.j) % SHAPES.len()];
-                let fg = pal.candies[f.palette % 5];
+                let fg = style.candy(f.batch, f.j).bright;
                 put(&mut grid, fx, fy, glyph, Some(fg), None);
             }
         }
@@ -1673,8 +1742,6 @@ pub fn demo_scene(seconds: f64, width: usize) -> Scene {
                     falling.push(FallingCandy {
                         batch: k,
                         j,
-                        shape: (k + j) % 5,
-                        palette: (k * 2 + j) % 5,
                         start_dx: release_dx(k, j),
                         start_y: release_height_for(k, j),
                         elapsed: t - rel,
@@ -1717,19 +1784,67 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn rainbow_keeps_bright_distinct_hues() {
+        let (red, _) = rainbow_color(Theme::TrueColor, 0, 0);
+        assert_eq!(red, ([202.0, 3.0, 3.0], [255.0, 31.0, 31.0]));
+        for theme in [Theme::TrueColor, Theme::Ansi256, Theme::Ansi16] {
+            for start in 0..360 {
+                let seed = if theme == Theme::TrueColor { start << 55 } else { start };
+                let style = RenderStyle::from_seed(theme, SizeMode::Auto, Some(seed));
+                let mut seen = Vec::new();
+                for (i, candy) in style.candies.iter().enumerate() {
+                    let (shadow, light) = candy.ramp;
+                    assert!(shadow.contains(&3.0) && shadow.contains(&202.0));
+                    assert!(light.contains(&31.0) && light.contains(&255.0));
+                    if theme == Theme::Ansi16 {
+                        let (dark, bright) = candy.ansi_pair();
+                        assert!((9..=14).contains(&bright));
+                        assert_eq!(dark + 8, bright);
+                        if i >= 6 {
+                            assert_eq!(candy.bright, seen[i % 6]);
+                            continue;
+                        }
+                    }
+                    assert!(!seen.contains(&candy.bright));
+                    seen.push(candy.bright);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rainbow_follows_candy_through_release_and_resize() {
+        let style = RenderStyle::from_seed(Theme::Ansi16, SizeMode::Auto, Some(4));
+        for batch in 0..5 {
+            let release = PERIOD * batch as f64 + release_times(batch)[0];
+            let (dark, bright) = style.candy(batch, 0).ansi_pair();
+            for t in [release - 0.03, release + 0.03] {
+                let scene = demo_scene(t, 89);
+                let mini = render_to_ansi(&scene, 90, 10, &style);
+                let full = render_to_ansi(&scene, 90, 25, &style);
+                let bright_code = format!("\x1b[{}m", 90 + bright - 8);
+                let dark_code = format!("\x1b[{}m", 30 + dark);
+                assert!(mini.lines[1].contains(&bright_code));
+                assert!(full.lines.iter().any(|line| line.contains(&bright_code)));
+                assert!(full.lines.iter().any(|line| line.contains(&dark_code)));
+            }
+        }
+    }
+
+    #[test]
     fn renders_all_three_themes_and_dynamic_sizes() {
         let s = demo_scene(1.1, 89);
-        let f_orig = render_to_ansi(&s, 90, 25, Theme::TrueColor, SizeMode::Full);
+        let f_orig = render_to_ansi(&s, 90, 25, &RenderStyle::new(Theme::TrueColor, SizeMode::Full, false));
         assert_eq!(f_orig.lines.len(), 24);
         assert!(f_orig.lines.iter().any(|l| l.contains('─')));
         assert!(f_orig.lines.iter().any(|l| l.contains("38;2;")));
 
-        let f_256 = render_to_ansi(&s, 90, 25, Theme::Ansi256, SizeMode::Full);
+        let f_256 = render_to_ansi(&s, 90, 25, &RenderStyle::new(Theme::Ansi256, SizeMode::Full, false));
         assert_eq!(f_256.lines.len(), 24);
         assert!(f_256.lines.iter().any(|l| l.contains("38;5;")));
         assert!(f_256.lines.iter().all(|l| !l.contains("38;2;") && !l.contains("48;2;")));
 
-        let f_16 = render_to_ansi(&s, 90, 25, Theme::Ansi16, SizeMode::Full);
+        let f_16 = render_to_ansi(&s, 90, 25, &RenderStyle::new(Theme::Ansi16, SizeMode::Full, false));
         assert_eq!(f_16.lines.len(), 24);
         assert!(f_16
             .lines
@@ -1737,28 +1852,28 @@ mod tests {
             .all(|l| !l.contains("38;2;") && !l.contains("48;2;") && !l.contains("38;5;") && !l.contains("48;5;")));
         assert!(f_16.lines.iter().all(|l| !l.contains("\x1b[30m") && !l.contains("\x1b[40m")));
 
-        let f_auto_full = render_to_ansi(&s, 90, 25, Theme::TrueColor, SizeMode::Auto);
+        let f_auto_full = render_to_ansi(&s, 90, 25, &RenderStyle::new(Theme::TrueColor, SizeMode::Auto, false));
         assert_eq!(f_auto_full.lines.len(), 24);
 
-        let f_auto_mini = render_to_ansi(&s, 60, 16, Theme::TrueColor, SizeMode::Auto);
+        let f_auto_mini = render_to_ansi(&s, 60, 16, &RenderStyle::new(Theme::TrueColor, SizeMode::Auto, false));
         assert_eq!(f_auto_mini.lines.len(), 5);
 
-        let f_mini_16 = render_to_ansi(&s, 60, 25, Theme::Ansi16, SizeMode::Mini);
+        let f_mini_16 = render_to_ansi(&s, 60, 25, &RenderStyle::new(Theme::Ansi16, SizeMode::Mini, false));
         assert_eq!(f_mini_16.lines.len(), 5);
         assert!(f_mini_16
             .lines
             .iter()
             .all(|l| !l.contains("38;2;") && !l.contains("48;2;") && !l.contains("38;5;") && !l.contains("48;5;")));
 
-        let f_mini_256 = render_to_ansi(&s, 60, 25, Theme::Ansi256, SizeMode::Mini);
+        let f_mini_256 = render_to_ansi(&s, 60, 25, &RenderStyle::new(Theme::Ansi256, SizeMode::Mini, false));
         assert_eq!(f_mini_256.lines.len(), 5);
         assert!(f_mini_256.lines.iter().any(|l| l.contains("38;5;")));
 
-        let f_wrap = render_to_ansi(&demo_scene(17.1, 60), 60, 10, Theme::Ansi16, SizeMode::Mini);
+        let f_wrap = render_to_ansi(&demo_scene(17.1, 60), 60, 10, &RenderStyle::new(Theme::Ansi16, SizeMode::Mini, false));
         assert_eq!(f_wrap.lines.len(), 5);
         assert!(f_wrap.lines.iter().any(|l| l.contains('⋈')));
 
-        let f_top = render_to_ansi(&demo_scene(PERIOD * 2.0 + 0.13, 60), 60, 10, Theme::Ansi16, SizeMode::Mini);
+        let f_top = render_to_ansi(&demo_scene(PERIOD * 2.0 + 0.13, 60), 60, 10, &RenderStyle::new(Theme::Ansi16, SizeMode::Mini, false));
         assert_eq!(f_top.lines.len(), 5);
         assert!(f_top.lines.iter().any(|l| l.contains('•')));
 
@@ -1766,7 +1881,7 @@ mod tests {
         assert_eq!(p03_scene.batch, 3);
         assert!(!p03_scene.falling.is_empty());
         assert!((p03_scene.falling[0].start_dx - 0.48).abs() < 1e-6);
-        let f_p03_mini = render_to_ansi(&p03_scene, 60, 10, Theme::Ansi16, SizeMode::Mini);
+        let f_p03_mini = render_to_ansi(&p03_scene, 60, 10, &RenderStyle::new(Theme::Ansi16, SizeMode::Mini, false));
         assert_eq!(f_p03_mini.lines.len(), 5);
     }
 
@@ -1784,7 +1899,7 @@ mod tests {
     #[test]
     fn ansi_rle_deduplicates_rail_colors() {
         let s = demo_scene(0.2, 89);
-        let f = render_to_ansi(&s, 90, 25, Theme::TrueColor, SizeMode::Full);
+        let f = render_to_ansi(&s, 90, 25, &RenderStyle::new(Theme::TrueColor, SizeMode::Full, false));
         let rail_row = f.lines.iter().find(|l| l.contains('─')).unwrap();
         let esc_count = rail_row.matches("\x1b[38;2;").count();
         assert!(esc_count < 25, "expected deduplicated ANSI, got {esc_count}");
@@ -1792,11 +1907,12 @@ mod tests {
 
     #[test]
     fn frame_render_is_fast() {
-        let _ = render_to_ansi(&demo_scene(1.0, 89), 90, 25, Theme::TrueColor, SizeMode::Full);
+        let style = RenderStyle::new(Theme::TrueColor, SizeMode::Full, false);
+        let _ = render_to_ansi(&demo_scene(1.0, 89), 90, 25, &style);
         let t0 = Instant::now();
         for i in 0..60 {
             let s = demo_scene(i as f64 * 0.3, 89);
-            let _ = render_to_ansi(&s, 90, 25, Theme::TrueColor, SizeMode::Full);
+            let _ = render_to_ansi(&s, 90, 25, &style);
         }
         let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 60.0;
         let limit = if cfg!(debug_assertions) { 20.0 } else { 2.0 };

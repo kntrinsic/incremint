@@ -67,6 +67,7 @@ pub enum ViewMode {
 pub struct AppConfig {
     pub ui_mode: UiMode,
     pub theme: Theme,
+    pub rainbow: bool,
     pub size_mode: SizeMode,
     pub initial_view: ViewMode,
     pub click_to_open: bool,
@@ -83,6 +84,7 @@ impl Default for AppConfig {
         Self {
             ui_mode: UiMode::Auto,
             theme: Theme::TrueColor,
+            rainbow: false,
             size_mode: SizeMode::Auto,
             initial_view: ViewMode::Eshop,
             click_to_open: true,
@@ -106,6 +108,7 @@ struct FileConfig {
 struct UiFileConfig {
     mode: Option<UiMode>,
     theme: Option<Theme>,
+    rainbow: Option<bool>,
     size: Option<SizeMode>,
     initial_view: Option<ViewMode>,
     click_to_open: Option<bool>,
@@ -181,6 +184,9 @@ fn apply_file_config(cfg: &mut AppConfig, fc: FileConfig) {
         if let Some(v) = ui.theme {
             cfg.theme = v;
         }
+        if let Some(v) = ui.rainbow {
+            cfg.rainbow = v;
+        }
         if let Some(v) = ui.size {
             cfg.size_mode = v;
         }
@@ -219,6 +225,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
     let mut explicit_config: Option<PathBuf> = None;
     let mut ui_mode: Option<UiMode> = None;
     let mut theme: Option<Theme> = None;
+    let mut rainbow = None;
     let mut size_mode: Option<SizeMode> = None;
     let mut initial_view: Option<ViewMode> = None;
     let mut click_to_open: Option<bool> = None;
@@ -233,6 +240,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
     while i < args.len() {
         let a = args[i].as_str();
         match a {
+            "--rainbow" | "--no-rainbow" => rainbow = Some(a == "--rainbow"),
             "-h" | "--help" => {
                 command = Some(CommandKind::Help);
                 break;
@@ -307,6 +315,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
                 i += 1;
                 while i < args.len() {
                     match args[i].as_str() {
+                        "--rainbow" | "--no-rainbow" => rainbow = Some(args[i] == "--rainbow"),
                         "--total" => {
                             i += 1;
                             let v = args.get(i).ok_or("--total requires bytes")?;
@@ -335,6 +344,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
                 while i < args.len() {
                     match args[i].as_str() {
                         "--loop" => loop_mode = true,
+                        "--rainbow" | "--no-rainbow" => rainbow = Some(args[i] == "--rainbow"),
                         "--duration" => {
                             i += 1;
                             let v = args.get(i).ok_or("--duration requires seconds")?;
@@ -410,6 +420,9 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
     if let Some(v) = theme {
         cfg.theme = v;
     }
+    if let Some(v) = rainbow {
+        cfg.rainbow = v;
+    }
     if let Some(v) = size_mode {
         cfg.size_mode = v;
     }
@@ -452,6 +465,8 @@ OPTIONS:
   --ui <auto|line|off>    Display mode (default: auto)
   --theme <truecolor|ansi256|ansi16>
                           Color palette (default: truecolor; aliases: original, terminal)
+  --rainbow               Vary candy hues while keeping the original shading
+  --no-rainbow            Use the original five colors (default)
   --size <auto|full|mini> Display size (default: auto; mini for height < 25)
   --view <eshop|raw>      Initial view (toggle with Tab or v)
   --click-to-open         Wait for click/Enter/Space on wrapped gift (default)
@@ -515,11 +530,21 @@ mod tests {
     }
 
     #[test]
+    fn rainbow_flags_respect_command_boundaries() {
+        assert!(!AppConfig::default().rainbow);
+        assert!(parse_cli(&s(&["demo", "--rainbow"])).unwrap().config.rainbow);
+        assert!(parse_cli(&s(&["pipe", "--rainbow"])).unwrap().config.rainbow);
+        let p = parse_cli(&s(&["--rainbow", "--no-rainbow", "--", "curl", "--rainbow"])).unwrap();
+        assert!(!p.config.rainbow);
+    }
+
+    #[test]
     fn parse_toml_config() {
         let fc: FileConfig = toml::from_str(
             r#"
 [ui]
 theme = "terminal"
+rainbow = true
 size = "mini"
 click_to_open = false
 auto_open_seconds = 2.5
@@ -534,6 +559,7 @@ sfx_dir = "sfx"
         let mut cfg = AppConfig::default();
         apply_file_config(&mut cfg, fc);
         assert_eq!(cfg.theme, Theme::Ansi16);
+        assert!(cfg.rainbow);
         assert_eq!(cfg.size_mode, SizeMode::Mini);
         assert!(!cfg.click_to_open);
         assert!((cfg.auto_open_seconds - 2.5).abs() < 1e-9);
