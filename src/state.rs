@@ -1,6 +1,6 @@
 use crate::motion::{
-    FALL, HANG_OFFSET, Pattern, RAIL_Y, RELEASE, idle_sway, live_positions, release_dip,
-    release_dx,
+    EXIT_END, EXIT_START, FALL, HANG_OFFSET, P03_EXIT_DUR, Pattern, RAIL_Y, RELEASE,
+    idle_sway, live_positions, release_dip, release_dx,
 };
 use crate::sfx::SfxEvent;
 use std::collections::VecDeque;
@@ -86,7 +86,7 @@ pub struct LiveState {
     batch: usize,
     batch_consumed: usize,
     batch_entry_u: f64,
-    batch_exit_u: f64,
+    exit_elapsed: f64,
     batch_p: f64,
     dip_timer: Option<f64>,
     release_cooldown: f64,
@@ -132,7 +132,7 @@ impl LiveState {
             batch: 0,
             batch_consumed: 0,
             batch_entry_u: 0.0,
-            batch_exit_u: 0.0,
+            exit_elapsed: 0.0,
             batch_p: 0.0,
             dip_timer: None,
             release_cooldown: 0.0,
@@ -368,9 +368,18 @@ impl LiveState {
         }
 
         // Advance batch entry / exit / release queue
-        let is_split = Pattern::for_batch(self.batch) == Pattern::SplitCenter;
-        if self.batch_exit_u > 0.0 {
-            if !self.exit_sfx_played {
+        let pattern = Pattern::for_batch(self.batch);
+        let is_split = pattern == Pattern::SplitCenter;
+        let (slide_start, exit_end) = match pattern {
+            Pattern::LeftToRight | Pattern::RightToLeft => {
+                (EXIT_START - RELEASE[3], EXIT_END - RELEASE[3])
+            }
+            Pattern::Top => (0.0, EXIT_END - EXIT_START),
+            Pattern::SplitCenter => (0.0, P03_EXIT_DUR),
+        };
+        if self.batch_consumed == 4 {
+            self.exit_elapsed = (self.exit_elapsed + eff_dt).min(exit_end);
+            if !self.exit_sfx_played && self.exit_elapsed >= slide_start {
                 if is_split {
                     self.pending_sfx.push_back(SfxEvent::SlideOutRight);
                     self.pending_sfx.push_back(SfxEvent::SlideOutLeft);
@@ -384,10 +393,8 @@ impl LiveState {
                 }
                 self.exit_sfx_played = true;
             }
-            let exit_dur = if is_split { 0.40 } else { 0.50 };
-            self.batch_exit_u += eff_dt / exit_dur;
-            if self.batch_exit_u >= 1.0 {
-                self.batch_exit_u = 0.0;
+            if self.exit_elapsed >= exit_end && self.released < TOTAL_STEPS {
+                self.exit_elapsed = 0.0;
                 self.batch_entry_u = 0.0;
                 self.batch_consumed = 0;
                 self.batch_p = 0.0;
@@ -467,14 +474,13 @@ impl LiveState {
                 });
                 let _ = idx;
                 self.pending_sfx.push_back(SfxEvent::Drop);
-            } else if self.batch_consumed >= 4 && self.released < TOTAL_STEPS {
-                self.batch_exit_u = 0.001;
             }
         }
 
-        // Start wrapping only after job succeeded and all 20 candies landed & settled
+        // Keep the final hooks visible until they have slid off screen.
         if self.job_succeeded
             && self.landed >= TOTAL_STEPS
+            && self.exit_elapsed >= exit_end
             && self.falling.iter().all(|f| f.landed && f.rise_elapsed >= RISE_TIME)
         {
             self.phase = JobPhase::Wrapping;
@@ -507,7 +513,7 @@ impl LiveState {
             self.batch,
             self.batch_p,
             self.batch_entry_u,
-            self.batch_exit_u,
+            self.exit_elapsed,
             dip,
             width as f64,
             gap,
@@ -640,6 +646,35 @@ mod tests {
         }
         assert_eq!(st.landed, 20);
         assert_eq!(st.phase, JobPhase::Finished);
+    }
+
+    #[test]
+    fn final_batch_pulls_back_before_slide_and_wrap() {
+        let mut st = LiveState::new(false, 0.0, false, 1.8);
+        st.mark_succeeded();
+        let mut saw_pullback = false;
+        let mut saw_slide = false;
+        for _ in 0..300 {
+            st.tick(1.0 / 30.0);
+            if st.released < TOTAL_STEPS {
+                continue;
+            }
+            let x = st.to_scene(89, 13.0).hooks[3].0;
+            if st.phase == JobPhase::Wrapping {
+                assert!(saw_pullback && saw_slide);
+                assert!(x > 89.0);
+                return;
+            }
+            if x < 43.0 && !st.exit_sfx_played {
+                assert_eq!(st.landed, TOTAL_STEPS);
+                saw_pullback = true;
+            }
+            if x > 44.0 {
+                assert!(st.exit_sfx_played);
+                saw_slide = true;
+            }
+        }
+        panic!("final batch never reached wrapping");
     }
 
     #[test]

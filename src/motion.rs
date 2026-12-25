@@ -7,6 +7,9 @@ pub const ENTRY_LR: f64 = 11.0 / 30.0;
 pub const ENTRY_TOP: f64 = 9.0 / 30.0;
 pub const EXIT_START: f64 = (164.0 / 3.0 + (99.0 - 164.0 / 3.0) / 3.0) / 30.0;
 pub const EXIT_END: f64 = EXIT_START + 15.0 / 30.0;
+// P01_04 frames 12–20: pull back 30 units at 50 units per hook spacing.
+const PULLBACK_START: f64 = EXIT_START - 8.0 / 30.0;
+const TURNAROUND: f64 = 3.0 - 30.0 / 50.0;
 pub const PERIOD: f64 = 3.2;
 pub const RAIL_Y: f64 = 6.0;
 pub const HANG_OFFSET: f64 = 8.0;
@@ -80,9 +83,17 @@ pub fn release_dx(batch: usize, j: usize) -> f64 {
     }
 }
 
-fn progress(t: f64, p0: f64, p1: f64) -> f64 {
+fn horizontal_exit(t: f64, off: f64) -> f64 {
+    if t <= EXIT_START {
+        smooth(t, PULLBACK_START, EXIT_START, 3.0, TURNAROUND)
+    } else {
+        ease_in_quad(t, EXIT_START, EXIT_END, TURNAROUND, 3.0 + off)
+    }
+}
+
+fn progress(t: f64, off: f64) -> f64 {
     if t <= ENTRY_LR {
-        ease_out_quad(t, 0.0, ENTRY_LR, p0, 0.0)
+        ease_out_quad(t, 0.0, ENTRY_LR, -off, 0.0)
     } else if t <= RELEASE[0] {
         0.0
     } else if t <= RELEASE[1] {
@@ -91,12 +102,10 @@ fn progress(t: f64, p0: f64, p1: f64) -> f64 {
         smooth(t, RELEASE[1], RELEASE[2], 1.0, 2.0)
     } else if t <= RELEASE[3] {
         smooth(t, RELEASE[2], RELEASE[3], 2.0, 3.0)
-    } else if t <= EXIT_START {
+    } else if off == 0.0 {
         3.0
-    } else if t <= EXIT_END {
-        ease_in_quad(t, EXIT_START, EXIT_END, 3.0, p1)
     } else {
-        p1
+        horizontal_exit(t, off)
     }
 }
 
@@ -216,7 +225,7 @@ pub fn positions(batch: usize, t: f64, width: f64, gap: f64, rail_y: f64) -> [(f
     let d = if batch % 2 == 0 { 1.0 } else { -1.0 };
     let off = (cx + 8.0) / gap;
     let top = Pattern::for_batch(batch) == Pattern::Top;
-    let p = progress(t, if top { 0.0 } else { -off }, if top { 3.0 } else { 3.0 + off });
+    let p = progress(t, if top { 0.0 } else { off });
     let mut y = if top {
         let mut ty = ease_out_quad(t, 0.0, ENTRY_TOP, -14.0, rail_y);
         if t >= EXIT_START {
@@ -240,7 +249,7 @@ pub fn live_positions(
     batch: usize,
     batch_p: f64,
     entry_u: f64,
-    exit_u: f64,
+    exit_elapsed: f64,
     dip: f64,
     width: f64,
     gap: f64,
@@ -248,6 +257,7 @@ pub fn live_positions(
 ) -> [(f64, f64); 4] {
     let cx = (width as usize / 2) as f64;
     if Pattern::for_batch(batch) == Pattern::SplitCenter {
+        let exit_u = exit_elapsed / P03_EXIT_DUR;
         let norm = [1.5 * gap, 0.5 * gap, -0.5 * gap, -1.5 * gap];
         let sq = norm.map(|v| v * P03_SQ_RATIO);
         let out_off = cx + 8.0;
@@ -284,8 +294,8 @@ pub fn live_positions(
 
     let p = if top {
         batch_p
-    } else if exit_u > 0.0 {
-        ease_in_quad(exit_u, 0.0, 1.0, 3.0, 3.0 + off)
+    } else if exit_elapsed > 0.0 {
+        horizontal_exit(RELEASE[3] + exit_elapsed, off)
     } else if entry_u < 1.0 {
         ease_out_quad(entry_u, 0.0, 1.0, -off, 0.0)
     } else {
@@ -293,8 +303,8 @@ pub fn live_positions(
     };
 
     let mut y = if top {
-        if exit_u > 0.0 {
-            ease_in_quad(exit_u, 0.0, 1.0, rail_y, -14.0)
+        if exit_elapsed > 0.0 {
+            ease_in_quad(exit_elapsed, 0.0, EXIT_END - EXIT_START, rail_y, -14.0)
         } else {
             ease_out_quad(entry_u, 0.0, 1.0, -14.0, rail_y)
         }
@@ -326,6 +336,31 @@ mod tests {
         assert!(pos[0].1 < 0.0);
         let pos_arr = positions(2, 0.4, 89.0, 14.0, RAIL_Y);
         assert!((pos_arr[0].1 - RAIL_Y).abs() < 1e-6);
+    }
+
+    #[test]
+    fn horizontal_pullback_matches_demo_and_live() {
+        for (batch, direction) in [(0, 1.0), (1, -1.0), (4, 1.0)] {
+            for gap in [3.0, 13.0] {
+                for (t, offset) in [
+                    (RELEASE[3] + FALL, 0.0),
+                    (EXIT_START - 4.0 / 30.0, -0.3 * gap),
+                    (EXIT_START, -0.6 * gap),
+                    (EXIT_END, 52.0),
+                ] {
+                    let demo = positions(batch, t, 89.0, gap, RAIL_Y);
+                    let live = live_positions(
+                        batch, 3.0, 1.0, t - RELEASE[3], 0.0, 89.0, gap, RAIL_Y,
+                    );
+                    for j in 0..4 {
+                        let x = 44.0 + direction * ((3 - j) as f64 * gap + offset);
+                        assert!((demo[j].0 - x).abs() < 1e-6);
+                        assert!((live[j].0 - x).abs() < 1e-6);
+                    }
+                }
+            }
+        }
+        assert_eq!(positions(2, EXIT_START, 89.0, 13.0, RAIL_Y)[3].0, 44.0);
     }
 
     #[test]
